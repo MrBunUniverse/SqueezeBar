@@ -56,7 +56,6 @@ public final class AppState: ObservableObject {
         
         static let outputSuffix = "squeezebar.outputSuffix"
         static let stripMetadata = "squeezebar.stripMetadata"
-        static let hapticEnabled = "squeezebar.hapticEnabled"
         static let soundEnabled = "squeezebar.soundEnabled"
         static let historyList = "squeezebar.historyList"
         static let totalBytesSaved = "squeezebar.totalBytesSaved"
@@ -72,8 +71,8 @@ public final class AppState: ObservableObject {
         static let uiScale = "squeezebar.uiScale"
         static let appTransparency = "squeezebar.appTransparency"
         static let appGlassFrost = "squeezebar.appGlassFrost"
-        static let appGlassDepth = "squeezebar.appGlassDepth"
         static let floatingBallEnabled = "squeezebar.floatingBallEnabled"
+        static let shakeToSummonEnabled = "squeezebar.shakeToSummonEnabled"
     }
     
     // MARK: - App Window Transparency
@@ -83,9 +82,6 @@ public final class AppState: ObservableObject {
     @Published public var appGlassFrost: Double {
         didSet { UserDefaults.standard.set(appGlassFrost, forKey: Keys.appGlassFrost) }
     }
-    @Published public var appGlassDepth: Double {
-        didSet { UserDefaults.standard.set(appGlassDepth, forKey: Keys.appGlassDepth) }
-    }
 
     // MARK: - Desktop Floating Drop Ball
     @Published public var floatingBallEnabled: Bool {
@@ -93,6 +89,15 @@ public final class AppState: ObservableObject {
             UserDefaults.standard.set(floatingBallEnabled, forKey: Keys.floatingBallEnabled)
             DispatchQueue.main.async {
                 FloatingBallController.shared.updateVisibility()
+            }
+        }
+    }
+
+    @Published public var shakeToSummonEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(shakeToSummonEnabled, forKey: Keys.shakeToSummonEnabled)
+            DispatchQueue.main.async {
+                FloatingBallController.shared.updateDragMonitor()
             }
         }
     }
@@ -426,7 +431,7 @@ public final class AppState: ObservableObject {
             }
             stagedQueue.append(contentsOf: items)
             
-            if !items.isEmpty && hapticEnabled {
+            if !items.isEmpty {
                 NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
             }
             if items.isEmpty {
@@ -484,12 +489,6 @@ public final class AppState: ObservableObject {
     @Published public var stripMetadata: Bool {
         didSet {
             UserDefaults.standard.set(stripMetadata, forKey: Keys.stripMetadata)
-        }
-    }
-    
-    @Published public var hapticEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(hapticEnabled, forKey: Keys.hapticEnabled)
         }
     }
     
@@ -643,6 +642,12 @@ public final class AppState: ObservableObject {
         } else {
             self.floatingBallEnabled = UserDefaults.standard.bool(forKey: Keys.floatingBallEnabled)
         }
+
+        if UserDefaults.standard.object(forKey: Keys.shakeToSummonEnabled) == nil {
+            self.shakeToSummonEnabled = true
+        } else {
+            self.shakeToSummonEnabled = UserDefaults.standard.bool(forKey: Keys.shakeToSummonEnabled)
+        }
         
         if let rawScale = UserDefaults.standard.string(forKey: Keys.uiScale),
            let scale = UIScaleOption(rawValue: rawScale) {
@@ -653,13 +658,6 @@ public final class AppState: ObservableObject {
 
         self.appTransparency = min(max(UserDefaults.standard.object(forKey: Keys.appTransparency) as? Double ?? 0, 0), 1)
         self.appGlassFrost = min(max(UserDefaults.standard.object(forKey: Keys.appGlassFrost) as? Double ?? 0.12, 0), 1)
-        self.appGlassDepth = min(max(UserDefaults.standard.object(forKey: Keys.appGlassDepth) as? Double ?? 0.65, 0), 1)
-        
-        if UserDefaults.standard.object(forKey: Keys.hapticEnabled) == nil {
-            self.hapticEnabled = true
-        } else {
-            self.hapticEnabled = UserDefaults.standard.bool(forKey: Keys.hapticEnabled)
-        }
         
         if UserDefaults.standard.object(forKey: Keys.soundEnabled) == nil {
             self.soundEnabled = true
@@ -740,7 +738,7 @@ public final class AppState: ObservableObject {
         let fm = FileManager.default
 
         for i in 0..<recentResults.count {
-            guard ids.contains(recentResults[i].id) else { continue }
+            guard ids.contains(recentResults[i].id), recentResults[i].skipped != true else { continue }
             let originalItem = recentResults[i]
             let ext = originalItem.outputURL.pathExtension
             let directory = originalItem.outputURL.deletingLastPathComponent()
@@ -856,6 +854,7 @@ public final class AppState: ObservableObject {
                 defer { try? FileManager.default.removeItem(at: tempSource) }
                 await MediaCompressionEngine.shared.processDroppedURLs([tempSource])
                 if let result = self.recentResults.first(where: { $0.originalURL == tempSource }),
+                   result.skipped != true,
                    let compressedData = try? Data(contentsOf: result.outputURL) {
                     let pb = NSPasteboard.general
                     pb.clearContents()
@@ -905,7 +904,8 @@ public final class AppState: ObservableObject {
             jobs.activeJobs[idx].isPaused = false
             jobs.activeJobs[idx].error = error
             if let result = result {
-                jobs.activeJobs[idx].statusText = String(localized: "Saved \(result.formattedSaved) (-\(Int(result.percentSaved))%)")
+                jobs.activeJobs[idx].outcomeCaption = result.skipped == true ? nil : result.outcomeCaption
+                jobs.activeJobs[idx].statusText = result.skipped == true ? result.outcomeCaption! : String(localized: "Saved \(result.formattedSaved) (-\(Int(result.percentSaved))%)")
                 jobs.activeJobs[idx].progress = 1.0
                 recordResult(result)
             } else if let statusOverride {
@@ -1039,7 +1039,7 @@ public final class AppState: ObservableObject {
         } else {
             name = String(localized: "No supported files")
         }
-        recordFailure(fileName: name, message: String(localized: "No supported files"))
+        recordFailure(fileName: name, message: urls.isEmpty ? String(localized: "Couldn’t read that file. Try dragging it from Finder.") : String(localized: "Unsupported file type"))
     }
     
     /// Keeps failed files visible after their job row disappears, and surfaces the error on the DropBall.
@@ -1051,9 +1051,6 @@ public final class AppState: ObservableObject {
         
         showFailureBadge = true
         showSuccessBadge = false
-        if hapticEnabled {
-            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
-        }
         // Pop the ball out of its tucked state so the error is visible, then let it tuck away again.
         LiquidBallModel.shared.revealFromTuck()
         LiquidBallModel.shared.scheduleAutoTuck(afterSeconds: 3.5)
@@ -1079,13 +1076,6 @@ public final class AppState: ObservableObject {
         if soundEnabled {
             let soundName = soundTheme.systemSoundName
             NSSound(named: soundName)?.play()
-        }
-        
-        if hapticEnabled {
-            NSHapticFeedbackManager.defaultPerformer.perform(
-                .alignment,
-                performanceTime: .default
-            )
         }
         
         Task {

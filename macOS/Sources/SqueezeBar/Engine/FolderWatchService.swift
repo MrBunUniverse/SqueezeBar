@@ -77,7 +77,7 @@ public final class FolderWatchService: @unchecked Sendable {
             // Skip files still being copied in; one wait covers the whole batch.
             let urlsToProcess = await Self.waitUntilStable(candidates)
             guard !urlsToProcess.isEmpty, self.isCurrent(generation) else { return }
-            await MediaCompressionEngine.shared.processDroppedURLs(urlsToProcess)
+            await MediaCompressionEngine.shared.processDroppedURLs(urlsToProcess, reportEmpty: false)
         }
     }
 
@@ -85,9 +85,13 @@ public final class FolderWatchService: @unchecked Sendable {
         if fileName.hasPrefix(".") || fileName.hasPrefix("clipboard_") {
             return true
         }
-        guard !suffix.isEmpty else { return false }
+
         let baseName = (fileName as NSString).deletingPathExtension
-        return baseName.hasSuffix(suffix)
+        return Set([suffix, "_min"]).filter { !$0.isEmpty }.contains { ending in
+            if baseName.hasSuffix(ending) { return true }
+            let pattern = NSRegularExpression.escapedPattern(for: ending) + " \\([1-9][0-9]*\\)$"
+            return baseName.range(of: pattern, options: .regularExpression) != nil
+        }
     }
 
     private func isCurrent(_ generation: Int) -> Bool {

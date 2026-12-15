@@ -26,7 +26,11 @@ public enum PDFCompressorError: LocalizedError, Sendable {
 }
 
 public struct AcceleratedPDFCompressor: Sendable {
-    public init() {}
+    private let pageProvider: @Sendable (PDFDocument, Int) -> PDFPage?
+    public init() { pageProvider = { $0.page(at: $1) } }
+    init(pageProvider: @escaping @Sendable (PDFDocument, Int) -> PDFPage?) {
+        self.pageProvider = pageProvider
+    }
     
     public func outputExtension(for url: URL, config: CompressionConfiguration) -> String {
         return "pdf"
@@ -78,7 +82,7 @@ public struct AcceleratedPDFCompressor: Sendable {
         for index in 0..<totalPages {
             if control?.isCancelled == true { throw CancellationError() }
             try autoreleasepool {
-                guard let page = sourceDoc.page(at: index) else { throw PDFCompressorError.cannotCreatePage }
+                guard let page = pageProvider(sourceDoc, index) else { throw PDFCompressorError.cannotCreatePage }
                 
                 // Text and vector pages are copied as they are: rendering them to JPEG loses the text and usually grows the file.
                 if let cgPage = page.pageRef, !Self.pageHasImages(cgPage) {
@@ -94,6 +98,7 @@ public struct AcceleratedPDFCompressor: Sendable {
                     page.rotation = 0
                 }
                 
+                defer { page.rotation = pageRotation }
                 let scale = max(0.5, targetDPI / 72.0)
                 let pixelW = max(1, Int((mediaBounds.width * scale).rounded()))
                 let pixelH = max(1, Int((mediaBounds.height * scale).rounded()))
@@ -156,7 +161,7 @@ public struct AcceleratedPDFCompressor: Sendable {
                     kCGImageDestinationLossyCompressionQuality: targetQuality as CFNumber
                 ]
                 CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
-                CGImageDestinationFinalize(dest)
+                guard CGImageDestinationFinalize(dest) else { throw PDFCompressorError.cannotCreatePage }
                 
                 guard let compressedImage = NSImage(data: imgData as Data),
                       let newPage = PDFPage(image: compressedImage) else {
@@ -184,7 +189,7 @@ public struct AcceleratedPDFCompressor: Sendable {
             ]
         }
         
-        guard outputDoc.pageCount > 0 else {
+        guard outputDoc.pageCount == totalPages else {
             throw PDFCompressorError.cannotCreatePage
         }
         

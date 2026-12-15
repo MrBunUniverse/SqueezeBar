@@ -10,6 +10,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         // Ensure the app operates strictly as an accessory utility without a dock icon
         NSApp.setActivationPolicy(.accessory)
         setupMainMenu()
+        Task { await UpdateChecker.shared.check(manual: false) }
         
         Task.detached(priority: .utility) { AppState.removeClipboardFiles() }
         
@@ -28,11 +29,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         
         // Show floating desktop drop basket if enabled
         if state.floatingBallEnabled {
-            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                LiquidBallModel.shared.inflateIn()
-            }
             FloatingBallController.shared.show()
         }
+        FloatingBallController.shared.updateDragMonitor()
         
         if !UserDefaults.standard.bool(forKey: WelcomeWindowController.completedKey) {
             welcome.show()
@@ -40,6 +39,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        FloatingBallController.shared.stopDragMonitor()
         FolderWatchService.shared.stopMonitoring()
         AppState.shared.flushHistory()
     }
@@ -69,6 +69,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = mainMenu
     }
     
+    public func applicationDidBecomeActive(_ notification: Notification) {
+        Task { await UpdateChecker.shared.check(manual: false) }
+    }
+
     // MARK: - Quit
     // Every quit path (DropBall menu, status menu, popover, Cmd+Q) ends in NSApp.terminate, so they all pass through here.
     private var isAwaitingTerminateReply = false
@@ -95,7 +99,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         isAwaitingTerminateReply = true
         Task { @MainActor in
             if popsBall {
-                await LiquidBallModel.shared.playPop()
+                await FloatingBallController.shared.playQuitPop()
             }
             await MediaCompressionEngine.shared.waitUntilIdle()
             self.replyToTerminate()
@@ -160,12 +164,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor in
             guard AppState.shared.finderServiceEnabled else { return }
             
-            // Play haptic feedback
-            if AppState.shared.hapticEnabled {
-                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
-            }
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
             
-            await MediaCompressionEngine.shared.processDroppedURLs(urls)
+            await MediaCompressionEngine.shared.processDroppedURLs(urls, reportEmpty: false)
         }
     }
     

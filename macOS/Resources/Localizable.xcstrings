@@ -141,9 +141,6 @@
     "192 kbps (High)" : {
 
     },
-    "192 kbps (Quality)" : {
-
-    },
     "2 MB (Fast Web)" : {
 
     },
@@ -166,9 +163,6 @@
 
     },
     "256 kbps" : {
-
-    },
-    "256 kbps (High)" : {
 
     },
     "256 kbps (Studio)" : {
@@ -195,9 +189,6 @@
     "320 kbps (Max)" : {
 
     },
-    "320 kbps (Studio)" : {
-
-    },
     "50 FPS" : {
 
     },
@@ -216,9 +207,6 @@
     "64 kbps" : {
 
     },
-    "64 kbps (Compact)" : {
-
-    },
     "64 kbps (Voice)" : {
 
     },
@@ -229,6 +217,12 @@
 
     },
     "75%" : {
+
+    },
+    "8 kbps" : {
+
+    },
+    "8 kbps (Phone Call)" : {
 
     },
     "8-Bit" : {
@@ -246,6 +240,9 @@
     "Add Files" : {
 
     },
+    "Add files" : {
+
+    },
     "Allow Folder Access" : {
 
     },
@@ -255,7 +252,10 @@
     "Allows smart downscaling + bitrate reduction" : {
 
     },
-    "Already optimized" : {
+    "Already optimized — original kept, no new file saved" : {
+
+    },
+    "An update is available." : {
 
     },
     "Animated GIF" : {
@@ -289,9 +289,6 @@
 
     },
     "Audio compression failed: %@" : {
-
-    },
-    "Auto-squeeze watch folder" : {
 
     },
     "Automatic at %@. Choose Manual to adjust %@." : {
@@ -358,6 +355,18 @@
     "Change…" : {
 
     },
+    "Check for Updates" : {
+
+    },
+    "Check for updates automatically" : {
+
+    },
+    "Checking for updates…" : {
+
+    },
+    "Checks GitHub for new versions. Your files are never uploaded." : {
+
+    },
     "Choose a folder to allow access to your media files." : {
 
     },
@@ -412,7 +421,7 @@
     "Completed" : {
 
     },
-    "Completion feedback" : {
+    "Completion sound" : {
 
     },
     "Compresses immediately with your current presets" : {
@@ -454,13 +463,16 @@
     "Couldn’t access that folder. Please choose another folder." : {
 
     },
+    "Couldn’t check for updates. Please try again later." : {
+
+    },
+    "Couldn’t read that file. Try dragging it from Finder." : {
+
+    },
     "Create" : {
 
     },
     "Create Project Folder" : {
-
-    },
-    "Create subfolder for compressed files" : {
 
     },
     "Crystal" : {
@@ -637,7 +649,10 @@
     "File access" : {
 
     },
-    "Finder right-click quick action" : {
+    "File suffix" : {
+
+    },
+    "Finder action" : {
 
     },
     "Floating drop target that snaps to a screen edge" : {
@@ -664,9 +679,6 @@
     "GIF Framerate" : {
 
     },
-    "General" : {
-
-    },
     "Graphite" : {
 
     },
@@ -686,9 +698,6 @@
 
     },
     "HEX code" : {
-
-    },
-    "Haptic feedback on completion" : {
 
     },
     "Hero" : {
@@ -727,10 +736,7 @@
     "Images · Video · Audio · PDF, or click to choose" : {
 
     },
-    "Input methods" : {
-
-    },
-    "Interface scaling" : {
+    "Interface size" : {
 
     },
     "Invalid or corrupt image data" : {
@@ -748,7 +754,10 @@
     "Large" : {
 
     },
-    "Launch at system startup" : {
+    "Later" : {
+
+    },
+    "Launch at login" : {
 
     },
     "Lock Original Audio Quality" : {
@@ -886,13 +895,7 @@
     "Original (Before)" : {
 
     },
-    "Output" : {
-
-    },
     "Output Format" : {
-
-    },
-    "Output file suffix" : {
 
     },
     "Output would overwrite the original file" : {
@@ -949,10 +952,10 @@
     "Playback position" : {
 
     },
-    "Plays dynamic audio feedback upon completing batch or single file squeezes." : {
+    "Preserve Original" : {
 
     },
-    "Preserve Original" : {
+    "Preview sound" : {
 
     },
     "Project %lld" : {
@@ -1009,10 +1012,10 @@
     "Remove from History" : {
 
     },
-    "Removes author info and embedded thumbnail bloat" : {
+    "Remove metadata" : {
 
     },
-    "Removes location and camera info" : {
+    "Removes author info and embedded thumbnail bloat" : {
 
     },
     "Rename" : {
@@ -1024,13 +1027,16 @@
     "Rename Folder" : {
 
     },
+    "Report a Bug" : {
+
+    },
     "Reset" : {
 
     },
-    "Reset all compression stats" : {
+    "Reset all compression stats?" : {
 
     },
-    "Reset all compression stats?" : {
+    "Reset statistics…" : {
 
     },
     "Reset stats" : {
@@ -1063,7 +1069,7 @@
     "SQUEEZED AUDIO" : {
 
     },
-    "Save to folder" : {
+    "Save to" : {
 
     },
     "Saved %@" : {
@@ -1080,6 +1086,12 @@
       }
     },
     "Saved %@ so far" : {
+
+    },
+    "Saved to %@" : {
+
+    },
+    "Saving" : {
 
     },
     "Scale, glass, accent color" : {
@@ -1106,7 +1118,10 @@
     "Settings" : {
 
     },
-    "Shading" : {
+    "Shake a file while dragging to bring the ball to your cursor" : {
+
+    },
+    "Shake to summon" : {
 
     },
     "Show Desktop Drop Ball" : {
@@ -1115,10 +1130,13 @@
     "Side by Side" : {
 
     },
+    "Skipped" : {
+
+    },
     "Small" : {
 
     },
-    "Sound chime on completion" : {
+    "Sound" : {
 
     },
     "Split Slider" : {
@@ -1136,7 +1154,7 @@
     "SqueezeBar DropBall" : {
 
     },
-    "SqueezeBar v1.2.1 • SirJameTV" : {
+    "SqueezeBar v1.2.6" : {
 
     },
     "Squeezed" : {
@@ -1160,10 +1178,13 @@
     "Strip EXIF & Metadata" : {
 
     },
-    "Strip EXIF / metadata" : {
+    "Subfolder" : {
 
     },
     "Subfolder name" : {
+
+    },
+    "System" : {
 
     },
     "Target Size Limit" : {
@@ -1211,7 +1232,13 @@
     "Unmute" : {
 
     },
+    "Unsupported file type" : {
+
+    },
     "Unsupported media format" : {
+
+    },
+    "Version %@ is available" : {
 
     },
     "Video" : {
@@ -1229,10 +1256,16 @@
     "Video encoding failed: %@" : {
 
     },
+    "View update" : {
+
+    },
     "Visually Lossless" : {
 
     },
     "Volume" : {
+
+    },
+    "Watch folder" : {
 
     },
     "Web JPEG" : {
@@ -1253,16 +1286,13 @@
     "Window blur" : {
 
     },
-    "Window glass" : {
-
-    },
-    "Window shading" : {
-
-    },
     "Yellow" : {
 
     },
     "You can also select files later." : {
+
+    },
+    "You’re up to date." : {
 
     },
     "_min" : {

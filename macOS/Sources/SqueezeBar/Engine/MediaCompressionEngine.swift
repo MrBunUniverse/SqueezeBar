@@ -111,12 +111,13 @@ public actor MediaCompressionEngine {
     }
     
     // MARK: - Batch Processing Entry Point
-    public func processDroppedURLs(_ urls: [URL], targetFolderId: UUID? = nil) async {
+    @discardableResult
+    public func processDroppedURLs(_ urls: [URL], targetFolderId: UUID? = nil, reportEmpty: Bool = true) async -> Bool {
         // 1. Gather all individual media files (recursively expanding folders)
         let resolvedFiles = gatherMediaFiles(from: urls)
         guard !resolvedFiles.isEmpty else {
-            await AppState.shared.reportNoSupportedFiles(urls: urls)
-            return
+            if reportEmpty { await AppState.shared.reportNoSupportedFiles(urls: urls) }
+            return false
         }
         
         // 2. Fetch current config from main actor
@@ -133,6 +134,7 @@ public actor MediaCompressionEngine {
         }
         
         await runJobs(jobs, targetFolderId: targetFolderId, droppedURLs: urls)
+        return true
     }
     
     private func registerJob(url: URL, mediaType: MediaType, originalSize: Int64, config: CompressionConfiguration) async -> PendingJob {
@@ -255,7 +257,10 @@ public actor MediaCompressionEngine {
             let partialSize = fileSize(of: partialURL)
             if partialSize == 0 || (!convertedOnRequest && !Self.didSaveBytes(originalSize: originalSize, compressedSize: partialSize)) {
                 try? FileManager.default.removeItem(at: partialURL)
-                await AppState.shared.finishJob(id: jobId, result: nil, error: nil, statusOverride: String(localized: "Already optimized"))
+                let duration = Date().timeIntervalSince(startTime)
+                var skipped = CompressionResult(originalURL: url, outputURL: url, originalSize: originalSize, compressedSize: originalSize, duration: duration, mediaType: mediaType, folderId: targetFolderId)
+                skipped.skipped = true
+                await AppState.shared.finishJob(id: jobId, result: skipped, error: nil)
                 return false
             }
             try FileManager.default.moveItem(at: partialURL, to: destinationURL)
@@ -281,7 +286,7 @@ public actor MediaCompressionEngine {
             return false
         }
         
-        let result = CompressionResult(
+        var result = CompressionResult(
             originalURL: url,
             outputURL: destinationURL,
             originalSize: originalSize,
@@ -293,6 +298,7 @@ public actor MediaCompressionEngine {
             folderId: targetFolderId
         )
         
+        result.savedFolderName = CompressionResult.destinationFolderName(source: url, output: destinationURL, customOutputFolder: config.customOutputFolder, exportToSubfolder: config.exportToSubfolder)
         await AppState.shared.finishJob(id: jobId, result: result, error: nil)
         return true
     }
@@ -612,17 +618,24 @@ public actor MediaCompressionEngine {
 }
 
 
-/// Encoders report progress per frame; only forward whole-percent changes so the UI isn't invalidated hundreds of times a second.
-private final class ProgressGate: @unchecked Sendable {
+/// Encoders report progress per frame; only forward whole-percent changes, and at most one per `minInterval`,
+/// so the UI isn't invalidated hundreds of times a second. The first report, 0% and 100% always pass.
+final class ProgressGate: @unchecked Sendable {
+    /// Seconds between forwarded reports (10 Hz). The progress animations use the same duration so the bar moves evenly.
+    static let minInterval: TimeInterval = 0.1
+
     private let lock = NSLock()
     private var lastPercent = -1
+    private var lastTime: TimeInterval = 0
 
-    func shouldReport(_ progress: Double) -> Bool {
+    func shouldReport(_ progress: Double, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         let percent = Int(progress * 100)
         lock.lock()
         defer { lock.unlock() }
         guard percent != lastPercent else { return false }
+        guard lastPercent < 0 || percent <= 0 || percent >= 100 || now - lastTime >= Self.minInterval else { return false }
         lastPercent = percent
+        lastTime = now
         return true
     }
 }
