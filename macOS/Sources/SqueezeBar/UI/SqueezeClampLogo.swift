@@ -20,20 +20,25 @@ public struct SqueezeClampShape: Shape {
 
     public static let barCount = bars.count
 
-    /// Path for a single bar, so callers can style each one separately.
-    public func barPath(_ index: Int, in rect: CGRect) -> Path {
+    /// Frame for a single bar in `rect`, so callers can lay out custom fills (like liquid progress) inside each pill.
+    public func barRect(_ index: Int, in rect: CGRect) -> CGRect {
         let (x0, x1, y) = Self.bars[index]
         let design = Self.designRect
         let scale = min(rect.width / design.width, rect.height / design.height)
         let ox = rect.midX - design.width * scale / 2
         let oy = rect.midY - design.height * scale / 2
-        let radius = Self.barHeight * scale / 2
-        let bar = CGRect(
+        return CGRect(
             x: ox + (x0 - design.minX) * scale,
             y: oy + (y - design.minY) * scale,
             width: (x1 - x0) * scale,
             height: Self.barHeight * scale
         )
+    }
+
+    /// Path for a single bar, so callers can style each one separately.
+    public func barPath(_ index: Int, in rect: CGRect) -> Path {
+        let bar = barRect(index, in: rect)
+        let radius = bar.height / 2
         return Path(roundedRect: bar, cornerSize: CGSize(width: radius, height: radius))
     }
 
