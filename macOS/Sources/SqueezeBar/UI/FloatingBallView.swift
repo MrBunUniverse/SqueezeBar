@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 public struct FloatingBallView: View {
-    @ObservedObject private var state = AppState.shared
+    @ObservedObject private var state = AppState.shared.ballPresentation
     @ObservedObject private var jobs = AppState.shared.jobs
     @ObservedObject private var liquidModel: LiquidBallModel
     
@@ -254,7 +254,7 @@ public struct FloatingBallView: View {
                 .shadow(color: .black.opacity(0.30), radius: 2)
                 .transition(.scale.combined(with: .opacity))
         } else if jobs.isProcessing {
-            if state.areAllPausableJobsPaused {
+            if jobs.areAllPausableJobsPaused {
                 Image(systemName: "pause.fill")
                     .font(.system(size: 18, weight: .black, design: .rounded))
                     .foregroundColor(state.accentColor)

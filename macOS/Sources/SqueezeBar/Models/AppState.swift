@@ -10,6 +10,23 @@ public final class JobBoard: ObservableObject {
     @Published public var activeJobs: [CompressionJob] = []
     @Published public var overallProgress: Double = 0.0
     @Published public var isProcessing: Bool = false
+
+    public var hasPausableJobs: Bool {
+        activeJobs.contains { !$0.isFinished && $0.canPause }
+    }
+
+    public var areAllPausableJobsPaused: Bool {
+        let pausable = activeJobs.filter { !$0.isFinished && $0.canPause }
+        return !pausable.isEmpty && pausable.allSatisfy { $0.isPaused }
+    }
+}
+
+/// Minimal state slice observed by FloatingBallView so unrelated AppState edits (sliders, profiles, history) never re-render the idle orb.
+@MainActor
+public final class BallPresentationState: ObservableObject {
+    @Published public var accentColor: Color = Color(red: 0.1, green: 0.5, blue: 1.0)
+    @Published public var showSuccessBadge: Bool = false
+    @Published public var showFailureBadge: Bool = false
 }
 
 @MainActor
@@ -79,10 +96,10 @@ public final class AppState: ObservableObject {
     
     // MARK: - App Window Transparency
     @Published public var appTransparency: Double {
-        didSet { UserDefaults.standard.set(appTransparency, forKey: Keys.appTransparency) }
+        didSet { scheduleSliderDefaultsSave(key: Keys.appTransparency, value: appTransparency) }
     }
     @Published public var appGlassFrost: Double {
-        didSet { UserDefaults.standard.set(appGlassFrost, forKey: Keys.appGlassFrost) }
+        didSet { scheduleSliderDefaultsSave(key: Keys.appGlassFrost, value: appGlassFrost) }
     }
 
     // MARK: - Desktop Floating Drop Ball
@@ -127,12 +144,14 @@ public final class AppState: ObservableObject {
     @Published public var accentTheme: AccentColorTheme {
         didSet {
             UserDefaults.standard.set(accentTheme.rawValue, forKey: Keys.accentTheme)
+            ballPresentation.accentColor = accentColor
         }
     }
     
     @Published public var customAccentHex: String {
         didSet {
             UserDefaults.standard.set(customAccentHex, forKey: Keys.customAccentHex)
+            ballPresentation.accentColor = accentColor
         }
     }
     
@@ -198,13 +217,13 @@ public final class AppState: ObservableObject {
     
     @Published public var imageQualitySlider: Double {
         didSet {
-            UserDefaults.standard.set(imageQualitySlider, forKey: Keys.imageQualitySlider)
+            scheduleSliderDefaultsSave(key: Keys.imageQualitySlider, value: imageQualitySlider)
         }
     }
     
     @Published public var imageResolutionScale: Double {
         didSet {
-            UserDefaults.standard.set(imageResolutionScale, forKey: Keys.imageResolutionScale)
+            scheduleSliderDefaultsSave(key: Keys.imageResolutionScale, value: imageResolutionScale)
         }
     }
     
@@ -230,13 +249,13 @@ public final class AppState: ObservableObject {
     
     @Published public var videoQualitySlider: Double {
         didSet {
-            UserDefaults.standard.set(videoQualitySlider, forKey: Keys.videoQualitySlider)
+            scheduleSliderDefaultsSave(key: Keys.videoQualitySlider, value: videoQualitySlider)
         }
     }
     
     @Published public var videoResolutionScale: Double {
         didSet {
-            UserDefaults.standard.set(videoResolutionScale, forKey: Keys.videoResolutionScale)
+            scheduleSliderDefaultsSave(key: Keys.videoResolutionScale, value: videoResolutionScale)
         }
     }
     
@@ -268,7 +287,7 @@ public final class AppState: ObservableObject {
     
     @Published public var pdfImageQuality: Double {
         didSet {
-            UserDefaults.standard.set(pdfImageQuality, forKey: Keys.pdfImageQuality)
+            scheduleSliderDefaultsSave(key: Keys.pdfImageQuality, value: pdfImageQuality)
         }
     }
     
@@ -683,12 +702,25 @@ public final class AppState: ObservableObject {
     // MARK: - Runtime State
     // Job progress ticks on their own object, so they don't re-render every AppState observer.
     public let jobs = JobBoard()
+    public let ballPresentation = BallPresentationState()
     public var isProcessing: Bool { jobs.isProcessing }
     public var overallProgress: Double { jobs.overallProgress }
     public var activeJobs: [CompressionJob] { jobs.activeJobs }
     @Published public var recentResults: [CompressionResult] = []
-    @Published public var showSuccessBadge: Bool = false
-    @Published public var showFailureBadge: Bool = false
+    @Published public var showSuccessBadge: Bool = false {
+        didSet {
+            if ballPresentation.showSuccessBadge != showSuccessBadge {
+                ballPresentation.showSuccessBadge = showSuccessBadge
+            }
+        }
+    }
+    @Published public var showFailureBadge: Bool = false {
+        didSet {
+            if ballPresentation.showFailureBadge != showFailureBadge {
+                ballPresentation.showFailureBadge = showFailureBadge
+            }
+        }
+    }
     @Published public var failedJobs: [FailedJob] = []
     
     // MARK: - Cumulative Stats
@@ -810,6 +842,7 @@ public final class AppState: ObservableObject {
         self.totalOriginalBytes = Int64(UserDefaults.standard.integer(forKey: Keys.totalOriginalBytes))
         self.totalFilesProcessed = UserDefaults.standard.integer(forKey: Keys.totalFilesProcessed)
         
+        ballPresentation.accentColor = accentColor
         updateLaunchAtLoginStatus()
         loadProfiles()
         loadFolders()
@@ -973,37 +1006,52 @@ public final class AppState: ObservableObject {
         }
         
         // 2. Check for image data (e.g. screenshot copied to clipboard)
-        if let rawData = pasteboard.data(forType: .png) ?? pasteboard.data(forType: .tiff) {
-            let pngData: Data
-            if pasteboard.data(forType: .png) != nil {
-                pngData = rawData
-            } else if let rep = NSBitmapImageRep(data: rawData),
-                      let converted = rep.representation(using: .png, properties: [:]) {
-                pngData = converted
-            } else {
-                pngData = rawData
-            }
-            
+        let pngPayload = pasteboard.data(forType: .png)
+        let tiffPayload = pngPayload == nil ? pasteboard.data(forType: .tiff) : nil
+        if let rawData = pngPayload ?? tiffPayload {
+            let alreadyPNG = (pngPayload != nil)
             let tempSource = FileManager.default.temporaryDirectory.appendingPathComponent("clipboard_temp_\(UUID().uuidString).png")
-            do {
-                try pngData.write(to: tempSource)
-            } catch {
-                recordFailure(fileName: String(localized: "Clipboard"), message: error.localizedDescription)
-                return
-            }
             
             Task { @MainActor in
+                let writeError: Error? = await Task.detached(priority: .userInitiated) {
+                    let pngData: Data
+                    if alreadyPNG {
+                        pngData = rawData
+                    } else if let rep = NSBitmapImageRep(data: rawData),
+                              let converted = rep.representation(using: .png, properties: [:]) {
+                        pngData = converted
+                    } else {
+                        pngData = rawData
+                    }
+                    do {
+                        try pngData.write(to: tempSource)
+                        return nil
+                    } catch {
+                        return error
+                    }
+                }.value
+                
+                if let writeError {
+                    recordFailure(fileName: String(localized: "Clipboard"), message: writeError.localizedDescription)
+                    return
+                }
+                
                 defer { try? FileManager.default.removeItem(at: tempSource) }
                 await MediaCompressionEngine.shared.processDroppedURLs([tempSource])
                 if let result = self.recentResults.first(where: { $0.originalURL == tempSource }),
-                   result.skipped != true,
-                   let compressedData = try? Data(contentsOf: result.outputURL) {
-                    let pb = NSPasteboard.general
-                    pb.clearContents()
-                    if let compressedImage = NSImage(data: compressedData) {
-                        pb.writeObjects([compressedImage, result.outputURL as NSURL])
-                    } else {
-                        pb.writeObjects([result.outputURL as NSURL])
+                   result.skipped != true {
+                    let outputURL = result.outputURL
+                    let compressedData = await Task.detached(priority: .userInitiated) {
+                        try? Data(contentsOf: outputURL)
+                    }.value
+                    if let compressedData {
+                        let pb = NSPasteboard.general
+                        pb.clearContents()
+                        if let compressedImage = NSImage(data: compressedData) {
+                            pb.writeObjects([compressedImage, outputURL as NSURL])
+                        } else {
+                            pb.writeObjects([outputURL as NSURL])
+                        }
                     }
                 }
             }
@@ -1074,12 +1122,11 @@ public final class AppState: ObservableObject {
     
     // MARK: - Pause / Resume
     public var hasPausableJobs: Bool {
-        jobs.activeJobs.contains { !$0.isFinished && $0.canPause }
+        jobs.hasPausableJobs
     }
     
     public var areAllPausableJobsPaused: Bool {
-        let pausable = jobs.activeJobs.filter { !$0.isFinished && $0.canPause }
-        return !pausable.isEmpty && pausable.allSatisfy { $0.isPaused }
+        jobs.areAllPausableJobsPaused
     }
     
     public func pauseJob(id: UUID) {
@@ -1226,6 +1273,31 @@ public final class AppState: ObservableObject {
         }
     }
     
+    // MARK: - Debounced Slider Persistence
+    private var pendingSliderDefaults: [String: Double] = [:]
+    private var sliderDefaultsSaveTask: Task<Void, Never>?
+
+    private func scheduleSliderDefaultsSave(key: String, value: Double) {
+        pendingSliderDefaults[key] = value
+        sliderDefaultsSaveTask?.cancel()
+        sliderDefaultsSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.flushSliderDefaults()
+        }
+    }
+
+    public func flushSliderDefaults() {
+        sliderDefaultsSaveTask?.cancel()
+        sliderDefaultsSaveTask = nil
+        guard !pendingSliderDefaults.isEmpty else { return }
+        let defaults = UserDefaults.standard
+        for (key, value) in pendingSliderDefaults {
+            defaults.set(value, forKey: key)
+        }
+        pendingSliderDefaults.removeAll()
+    }
+
     // MARK: - History & Persistence
     private var historySaveTask: Task<Void, Never>?
     private var historyDirty = false
@@ -1276,8 +1348,9 @@ public final class AppState: ObservableObject {
         }
     }
     
-    /// Immediately persists `recentResults` if a debounced save is pending (or unconditionally when called directly).
+    /// Immediately persists `recentResults` and any pending debounced slider values.
     public func flushHistory() {
+        flushSliderDefaults()
         historySaveTask?.cancel()
         historySaveTask = nil
         historyDirty = false

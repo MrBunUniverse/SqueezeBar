@@ -50,10 +50,10 @@ public struct AcceleratedImageCompressor: Sendable {
     ) throws {
         progressHandler?(0.05)
         
-        // 1. Open CGImageSource
+        // 1. Open CGImageSource (disable ImageIO frame caching to avoid RAM spikes on multi-frame GIFs/large batches)
         let sourceOptions: [CFString: Any] = [
-            kCGImageSourceShouldCache: true,
-            kCGImageSourceShouldCacheImmediately: true
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: false
         ]
         
         guard let imageSource = CGImageSourceCreateWithURL(sourceURL as CFURL, sourceOptions as CFDictionary) else {
@@ -76,13 +76,16 @@ public struct AcceleratedImageCompressor: Sendable {
         
         progressHandler?(0.25)
         
-        // 3. Build output
+        // 3. Build output (stream directly to destinationURL instead of buffering entire file in RAM)
         let isSingleFrameOutput = (actualOutputType == .jpeg || actualOutputType == .heic || actualOutputType == .png || actualOutputType == .bmp)
         let outputFrameCount = isSingleFrameOutput ? 1 : frameCount
-        let mutableData = CFDataCreateMutable(kCFAllocatorDefault, 0)!
+        let writesInPlace = sourceURL.standardizedFileURL == destinationURL.standardizedFileURL
+        let streamURL = writesInPlace
+            ? destinationURL.deletingLastPathComponent().appendingPathComponent(".squeezebar_\(UUID().uuidString)_\(destinationURL.lastPathComponent)")
+            : destinationURL
         
-        guard let destination = CGImageDestinationCreateWithData(
-            mutableData,
+        guard let destination = CGImageDestinationCreateWithURL(
+            streamURL as CFURL,
             actualOutputType.identifier as CFString,
             outputFrameCount,
             nil
@@ -99,79 +102,87 @@ public struct AcceleratedImageCompressor: Sendable {
             )
         }
         
-        // 5. Process each frame
+        // 5. Process each frame inside an autoreleasepool so decoded bitmaps are released immediately
         for i in 0..<outputFrameCount {
-            if control?.isCancelled == true { throw CancellationError() }
+            if control?.isCancelled == true {
+                if writesInPlace { try? FileManager.default.removeItem(at: streamURL) }
+                throw CancellationError()
+            }
             let frameProgress = 0.25 + (Double(i) / Double(max(outputFrameCount, 1))) * 0.60
             progressHandler?(frameProgress)
             
-            let frameProps = (CGImageSourceCopyPropertiesAtIndex(imageSource, i, nil) as? [CFString: Any]) ?? [:]
-            
-            // Decode once, at the output size: ImageIO applies EXIF rotation and downscales in the same pass.
-            let sourceLongEdge = CGFloat(max((frameProps[kCGImagePropertyPixelWidth] as? Int) ?? 0, (frameProps[kCGImagePropertyPixelHeight] as? Int) ?? 0))
-            let scaleFactor = CGFloat(config.imageResolutionScale)
-            var targetLongEdge = sourceLongEdge
-            if scaleFactor < 0.999 || strategy.maxDimension != nil {
-                targetLongEdge = min(sourceLongEdge * min(max(scaleFactor, 0.10), 1.0), strategy.maxDimension ?? .greatestFiniteMagnitude)
-            }
-            // Bake EXIF rotation/mirroring into pixels so stripping metadata cannot turn a portrait sideways.
-            let needsRotation = ((frameProps[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1) != 1
-            let cgImage: CGImage
-            if needsRotation || Int(targetLongEdge.rounded()) < Int(sourceLongEdge.rounded()) {
-                let thumbnailOptions: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: max(1, Int(targetLongEdge.rounded()))
-                ]
-                guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(imageSource, i, thumbnailOptions as CFDictionary) else {
-                    throw ImageCompressorError.noImageInSource
+            try autoreleasepool {
+                let frameProps = (CGImageSourceCopyPropertiesAtIndex(imageSource, i, nil) as? [CFString: Any]) ?? [:]
+                
+                // Decode once, at the output size: ImageIO applies EXIF rotation and downscales in the same pass.
+                let sourceLongEdge = CGFloat(max((frameProps[kCGImagePropertyPixelWidth] as? Int) ?? 0, (frameProps[kCGImagePropertyPixelHeight] as? Int) ?? 0))
+                let scaleFactor = CGFloat(config.imageResolutionScale)
+                var targetLongEdge = sourceLongEdge
+                if scaleFactor < 0.999 || strategy.maxDimension != nil {
+                    targetLongEdge = min(sourceLongEdge * min(max(scaleFactor, 0.10), 1.0), strategy.maxDimension ?? .greatestFiniteMagnitude)
                 }
-                cgImage = thumbnail
-            } else {
-                guard let image = CGImageSourceCreateImageAtIndex(imageSource, i, sourceOptions as CFDictionary) else {
-                    continue
+                // Bake EXIF rotation/mirroring into pixels so stripping metadata cannot turn a portrait sideways.
+                let needsRotation = ((frameProps[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1) != 1
+                let cgImage: CGImage
+                if needsRotation || Int(targetLongEdge.rounded()) < Int(sourceLongEdge.rounded()) {
+                    let thumbnailOptions: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceShouldCache: false,
+                        kCGImageSourceShouldCacheImmediately: false,
+                        kCGImageSourceThumbnailMaxPixelSize: max(1, Int(targetLongEdge.rounded()))
+                    ]
+                    guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(imageSource, i, thumbnailOptions as CFDictionary) else {
+                        throw ImageCompressorError.noImageInSource
+                    }
+                    cgImage = thumbnail
+                } else {
+                    guard let image = CGImageSourceCreateImageAtIndex(imageSource, i, sourceOptions as CFDictionary) else {
+                        return
+                    }
+                    cgImage = image
                 }
-                cgImage = image
-            }
-            
-            // --- Build per-frame destination properties ---
-            var opts: [CFString: Any] = [:]
-            
-            // Lossy quality (effective for JPEG / HEIC; ignored by PNG encoder)
-            opts[kCGImageDestinationLossyCompressionQuality] = Float(strategy.encoderQuality)
-            
-            // Preserve metadata unless user chose to strip
-            if !config.stripMetadata {
-                for key in [kCGImagePropertyExifDictionary,
-                            kCGImagePropertyTIFFDictionary,
-                            kCGImagePropertyIPTCDictionary,
-                            kCGImagePropertyColorModel] {
-                    if let val = frameProps[key] { opts[key] = val }
+                
+                // --- Build per-frame destination properties ---
+                var opts: [CFString: Any] = [:]
+                
+                // Lossy quality (effective for JPEG / HEIC; ignored by PNG encoder)
+                opts[kCGImageDestinationLossyCompressionQuality] = Float(strategy.encoderQuality)
+                
+                // Preserve metadata unless user chose to strip
+                if !config.stripMetadata {
+                    for key in [kCGImagePropertyExifDictionary,
+                                kCGImagePropertyTIFFDictionary,
+                                kCGImagePropertyIPTCDictionary,
+                                kCGImagePropertyColorModel] {
+                        if let val = frameProps[key] { opts[key] = val }
+                    }
+                    if var tiff = opts[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+                        tiff[kCGImagePropertyTIFFOrientation] = 1
+                        opts[kCGImagePropertyTIFFDictionary] = tiff
+                    }
                 }
-                if var tiff = opts[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
-                    tiff[kCGImagePropertyTIFFOrientation] = 1
-                    opts[kCGImagePropertyTIFFDictionary] = tiff
+                opts[kCGImagePropertyOrientation] = 1
+                
+                // GIF frame timing
+                if actualOutputType == .gif, let gifProps = frameProps[kCGImagePropertyGIFDictionary] {
+                    opts[kCGImagePropertyGIFDictionary] = gifProps
                 }
+                
+                CGImageDestinationAddImage(destination, cgImage, opts as CFDictionary)
             }
-            opts[kCGImagePropertyOrientation] = 1
-            
-            // GIF frame timing
-            if actualOutputType == .gif, let gifProps = frameProps[kCGImagePropertyGIFDictionary] {
-                opts[kCGImagePropertyGIFDictionary] = gifProps
-            }
-            
-            CGImageDestinationAddImage(destination, cgImage, opts as CFDictionary)
         }
         
         progressHandler?(0.88)
         
         guard CGImageDestinationFinalize(destination) else {
+            if writesInPlace { try? FileManager.default.removeItem(at: streamURL) }
             throw ImageCompressorError.cannotFinalizeDestination
         }
         
-        // 6. Write atomically
-        let finalData = mutableData as Data
-        try finalData.write(to: destinationURL, options: .atomic)
+        if writesInPlace {
+            _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: streamURL)
+        }
         
         progressHandler?(1.0)
     }
