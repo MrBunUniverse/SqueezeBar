@@ -165,8 +165,6 @@ public struct QuickPopoverView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    // Shows job progress (header, activity list), so it has to observe the job board directly.
-    @ObservedObject private var jobs = AppState.shared.jobs
     public var isDetachedWindow: Bool = false
     /// A hidden window drops its SwiftUI tree (HostedPopoverRoot), so the chosen tab is kept here for the reopen.
     private static var lastTab: PopoverTab = .activity
@@ -376,9 +374,7 @@ public struct QuickPopoverView: View {
                             }
                         }
                         
-                        if !jobs.activeJobs.isEmpty {
-                            activeQueueSection
-                        }
+                        ActiveQueueSectionView(accentColor: state.accentColor)
                         
                         if !state.failedJobs.isEmpty {
                             failedJobsSection
@@ -411,14 +407,8 @@ public struct QuickPopoverView: View {
                 // The animated S mark stands in for the "S" of the name. Idle: slow light sweep;
                 // while squeezing: bars light up with overall progress, like the menu bar icon.
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Group {
-                        if jobs.isProcessing {
-                            SqueezeProgressMark(progress: jobs.overallProgress, color: state.accentColor)
-                        } else {
-                            SqueezeWaveMark(lit: state.accentColor)
-                        }
-                    }
-                    .frame(width: 17, height: 20)
+                    HeaderLogoMarkView(accentColor: state.accentColor)
+                        .frame(width: 17, height: 20)
 
                     Text(verbatim: "queezeBar")
                         .font(.system(size: 19, weight: .bold, design: .rounded))
@@ -442,44 +432,11 @@ public struct QuickPopoverView: View {
             
             Spacer()
             
-            if jobs.isProcessing {
-                HStack(spacing: 5) {
-                    ProgressView()
-                        .scaleEffect(0.60)
-                        .frame(width: 12, height: 12)
-                    Text("Optimizing...")
-                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                        .foregroundColor(state.accentColor)
-                    
-                    Button {
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
-                            state.cancelAllJobs()
-                        }
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11, design: .rounded))
-                            .foregroundColor(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Cancel All Compression")
-                    .accessibilityLabel("Cancel All Compression")
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(state.accentColor.opacity(0.12)))
-            } else if state.showSuccessBadge {
-                HStack(spacing: 4) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 10.5, design: .rounded))
-                        .foregroundColor(.green)
-                    Text("Complete")
-                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                        .foregroundColor(.green)
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(Color.green.opacity(0.12)))
-            }
+            HeaderJobStatusBadge(
+                accentColor: state.accentColor,
+                showSuccessBadge: state.showSuccessBadge,
+                onCancelAll: { state.cancelAllJobs() }
+            )
         }
         .padding(.leading, isDetached ? 96 : 20)
         .padding(.trailing, 18)
@@ -896,197 +853,6 @@ public struct QuickPopoverView: View {
                                 .strokeBorder(Color.red.opacity(0.18), lineWidth: 0.5)
                         )
                 )
-            }
-        }
-    }
-    
-    // MARK: - Active Queue Section
-    private var activeQueueSection: some View {
-        let unfinished = jobs.activeJobs.filter { !$0.isFinished }
-        
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Current queue")
-                    .font(.system(size: 13, weight: .semibold, design: .rounded))
-                    .foregroundColor(.secondary)
-                Spacer()
-                
-                if state.hasPausableJobs {
-                    let allPaused = state.areAllPausableJobsPaused
-                    Button {
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
-                            if allPaused {
-                                state.resumeAllJobs()
-                            } else {
-                                state.pauseAllJobs()
-                            }
-                        }
-                    } label: {
-                        Label(allPaused ? "Resume All" : "Pause All", systemImage: allPaused ? "play.fill" : "pause.fill")
-                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                            .foregroundColor(state.accentColor)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2.5)
-                            .background(
-                                Capsule()
-                                    .fill(state.accentColor.opacity(0.12))
-                                    .overlay(
-                                        Capsule()
-                                            .strokeBorder(state.accentColor.opacity(0.25), lineWidth: 0.5)
-                                    )
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help(allPaused ? "Resume all paused tasks" : "Pause running video and audio tasks")
-                }
-                
-                if !unfinished.isEmpty {
-                    Button {
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
-                            state.cancelAllJobs()
-                        }
-                    } label: {
-                        Text(unfinished.count > 1 ? "Cancel All" : "Cancel")
-                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                            .foregroundColor(.red.opacity(0.85))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2.5)
-                            .background(
-                                Capsule()
-                                    .fill(Color.red.opacity(0.12))
-                                    .overlay(
-                                        Capsule()
-                                            .strokeBorder(Color.red.opacity(0.25), lineWidth: 0.5)
-                                    )
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help("Cancel running compression tasks")
-                }
-            }
-            
-            ForEach(jobs.activeJobs) { job in
-                let progressPct = Int(job.progress * 100)
-                
-                HStack(spacing: 9) {
-                    FileThumbnailView(url: job.fileURL, mediaType: job.mediaType, size: 30)
-                    
-                    VStack(alignment: .leading, spacing: 2.5) {
-                        Text(job.fileURL.lastPathComponent)
-                            .font(.system(size: 13, weight: .semibold, design: .rounded))
-                            .foregroundColor(.primary)
-                            .lineLimit(1)
-                        
-                        if let caption = job.outcomeCaption {
-                            Text(caption).font(.system(size: 11)).foregroundColor(.secondary)
-                        }
-                        Text(job.statusText)
-                            .font(.system(size: 11, design: .rounded))
-                            .foregroundColor(job.error == "Cancelled" || job.isFinished || job.isPaused ? .secondary : state.accentColor)
-                    }
-                    
-                    Spacer(minLength: 4)
-                    
-                    if !job.isFinished {
-                        // Compact Progress Pill
-                        Text("\(progressPct)%")
-                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                            .foregroundColor(state.accentColor)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(
-                                Capsule()
-                                    .fill(state.accentColor.opacity(0.15))
-                            )
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(state.accentColor.opacity(0.3), lineWidth: 0.5)
-                            )
-                        
-                        if job.canPause {
-                            Button {
-                                withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
-                                    if job.isPaused {
-                                        state.resumeJob(id: job.id)
-                                    } else {
-                                        state.pauseJob(id: job.id)
-                                    }
-                                }
-                            } label: {
-                                Image(systemName: job.isPaused ? "play.circle.fill" : "pause.circle.fill")
-                                    .font(.system(size: 14, design: .rounded))
-                                    .foregroundColor(job.isPaused ? state.accentColor : .secondary.opacity(0.8))
-                            }
-                            .buttonStyle(.plain)
-                            .help(job.isPaused ? "Resume this task" : "Pause this task")
-                            .accessibilityLabel(job.isPaused ? "Resume \(job.fileURL.lastPathComponent)" : "Pause \(job.fileURL.lastPathComponent)")
-                        }
-                        
-                        // Individual Cancel Button
-                        Button {
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
-                                state.cancelJob(id: job.id)
-                            }
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 14, design: .rounded))
-                                .foregroundColor(.secondary.opacity(0.8))
-                        }
-                        .buttonStyle(.plain)
-                        .help("Cancel this compression task")
-                        .accessibilityLabel("Cancel \(job.fileURL.lastPathComponent)")
-                    } else if job.error == "Cancelled" {
-                        Text("Cancelled")
-                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                            .foregroundColor(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2.5)
-                            .background(Capsule().surfaceFill(Color.surfaceWhite(0.06, for: colorScheme)))
-                    }
-                }
-                .padding(9)
-                .background {
-                    ZStack {
-                        // Base Glass Card matching Recent row surface aesthetic
-                        RoundedRectangle(cornerRadius: 10)
-                            .surfaceFill(
-                                LinearGradient(
-                                    colors: [Color.surfaceWhite(0.045, for: colorScheme), Color.surfaceWhite(0.015, for: colorScheme)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            .darkControlSurface(RoundedRectangle(cornerRadius: 10), borderless: true)
-
-                        // Liquid progress fill under row content
-                        if !job.isFinished {
-                            ActiveJobLiquidProgressFill(
-                                progress: job.progress,
-                                accentColor: state.accentColor,
-                                isPaused: job.isPaused
-                            )
-                        }
-                    }
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(
-                            colorScheme == .dark ? Color.surfaceWhite(0.07, for: colorScheme) : Color.black.opacity(0.06),
-                            lineWidth: 0.5
-                        )
-                        .allowsHitTesting(false)
-                }
-                .overlay(alignment: .bottom) {
-                    if !job.isFinished {
-                        Rectangle()
-                            .fill(state.accentColor.opacity(job.isPaused ? 0.25 : 0.40))
-                            .frame(height: 1)
-                            .allowsHitTesting(false)
-                    }
-                }
             }
         }
     }
@@ -3120,18 +2886,17 @@ public struct FileThumbnailView: View {
             // 1. Direct ImageIO Thumbnail for Images (Ultra-fast, hardware accelerated)
             let ext = url.pathExtension.lowercased()
             if mediaType == .image || ["png", "jpg", "jpeg", "webp", "gif", "heic", "tiff", "bmp", "avif"].contains(ext) {
-                if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+                let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+                if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) {
                     let options: [CFString: Any] = [
                         kCGImageSourceCreateThumbnailFromImageAlways: true,
                         kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceShouldCache: false,
                         kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
                     ]
                     if let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
                         return NSImage(cgImage: cgThumb, size: CGSize(width: size, height: size))
                     }
-                }
-                if let directImg = NSImage(contentsOf: url) {
-                    return directImg
                 }
             }
             
@@ -3142,8 +2907,8 @@ public struct FileThumbnailView: View {
                 generator.appliesPreferredTrackTransform = true
                 generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
                 let time = CMTime(seconds: 0.5, preferredTimescale: 600)
-                if let cgImage = try? generator.copyCGImage(at: time, actualTime: nil) {
-                    return NSImage(cgImage: cgImage, size: CGSize(width: size, height: size))
+                if let result = try? await generator.image(at: time) {
+                    return NSImage(cgImage: result.image, size: CGSize(width: size, height: size))
                 }
             }
             
@@ -3182,6 +2947,7 @@ private final class ThumbnailCache: @unchecked Sendable {
     
     private init() {
         cache.countLimit = 150
+        cache.totalCostLimit = 24 * 1024 * 1024
     }
     
     func image(for url: URL) -> NSImage? {
@@ -3189,7 +2955,267 @@ private final class ThumbnailCache: @unchecked Sendable {
     }
     
     func setImage(_ image: NSImage, for url: URL) {
-        cache.setObject(image, forKey: url as NSURL)
+        let rep = image.representations.first
+        let pixelW = rep?.pixelsWide ?? Int(image.size.width * 2)
+        let pixelH = rep?.pixelsHigh ?? Int(image.size.height * 2)
+        let byteCost = max(1, pixelW * pixelH * 4)
+        cache.setObject(image, forKey: url as NSURL, cost: byteCost)
+    }
+}
+
+// MARK: - Isolated JobBoard Observers (prevent job progress ticks from re-rendering QuickPopoverView)
+private struct HeaderLogoMarkView: View {
+    @ObservedObject private var jobs = AppState.shared.jobs
+    let accentColor: Color
+
+    var body: some View {
+        if jobs.isProcessing {
+            SqueezeProgressMark(progress: jobs.overallProgress, color: accentColor)
+        } else {
+            SqueezeWaveMark(lit: accentColor)
+        }
+    }
+}
+
+private struct HeaderJobStatusBadge: View {
+    @ObservedObject private var jobs = AppState.shared.jobs
+    let accentColor: Color
+    let showSuccessBadge: Bool
+    let onCancelAll: () -> Void
+
+    var body: some View {
+        if jobs.isProcessing {
+            HStack(spacing: 5) {
+                ProgressView()
+                    .scaleEffect(0.60)
+                    .frame(width: 12, height: 12)
+                Text("Optimizing...")
+                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                    .foregroundColor(accentColor)
+                
+                Button {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                        onCancelAll()
+                    }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11, design: .rounded))
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Cancel All Compression")
+                .accessibilityLabel("Cancel All Compression")
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(accentColor.opacity(0.12)))
+        } else if showSuccessBadge {
+            HStack(spacing: 4) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 10.5, design: .rounded))
+                    .foregroundColor(.green)
+                Text("Complete")
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .foregroundColor(.green)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(Color.green.opacity(0.12)))
+        }
+    }
+}
+
+private struct ActiveQueueSectionView: View {
+    @ObservedObject private var jobs = AppState.shared.jobs
+    @Environment(\.colorScheme) private var colorScheme
+    let accentColor: Color
+
+    var body: some View {
+        if !jobs.activeJobs.isEmpty {
+            let unfinished = jobs.activeJobs.filter { !$0.isFinished }
+            
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Current queue")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    
+                    if jobs.hasPausableJobs {
+                        let allPaused = jobs.areAllPausableJobsPaused
+                        Button {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                                if allPaused {
+                                    AppState.shared.resumeAllJobs()
+                                } else {
+                                    AppState.shared.pauseAllJobs()
+                                }
+                            }
+                        } label: {
+                            Label(allPaused ? "Resume All" : "Pause All", systemImage: allPaused ? "play.fill" : "pause.fill")
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                .foregroundColor(accentColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    Capsule()
+                                        .fill(accentColor.opacity(0.12))
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(accentColor.opacity(0.25), lineWidth: 0.5)
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help(allPaused ? "Resume all paused tasks" : "Pause running video and audio tasks")
+                    }
+                    
+                    if !unfinished.isEmpty {
+                        Button {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                                AppState.shared.cancelAllJobs()
+                            }
+                        } label: {
+                            Text(unfinished.count > 1 ? "Cancel All" : "Cancel")
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                .foregroundColor(.red.opacity(0.85))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    Capsule()
+                                        .fill(Color.red.opacity(0.12))
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(Color.red.opacity(0.25), lineWidth: 0.5)
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Cancel running compression tasks")
+                    }
+                }
+                
+                ForEach(jobs.activeJobs) { job in
+                    let progressPct = Int(job.progress * 100)
+                    
+                    HStack(spacing: 9) {
+                        FileThumbnailView(url: job.fileURL, mediaType: job.mediaType, size: 30)
+                        
+                        VStack(alignment: .leading, spacing: 2.5) {
+                            Text(job.fileURL.lastPathComponent)
+                                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                            
+                            if let caption = job.outcomeCaption {
+                                Text(caption).font(.system(size: 11)).foregroundColor(.secondary)
+                            }
+                            Text(job.statusText)
+                                .font(.system(size: 11, design: .rounded))
+                                .foregroundColor(job.error == "Cancelled" || job.isFinished || job.isPaused ? .secondary : accentColor)
+                        }
+                        
+                        Spacer(minLength: 4)
+                        
+                        if !job.isFinished {
+                            Text("\(progressPct)%")
+                                .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                                .foregroundColor(accentColor)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule()
+                                        .fill(accentColor.opacity(0.15))
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(accentColor.opacity(0.3), lineWidth: 0.5)
+                                )
+                            
+                            if job.canPause {
+                                Button {
+                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                                        if job.isPaused {
+                                            AppState.shared.resumeJob(id: job.id)
+                                        } else {
+                                            AppState.shared.pauseJob(id: job.id)
+                                        }
+                                    }
+                                } label: {
+                                    Image(systemName: job.isPaused ? "play.circle.fill" : "pause.circle.fill")
+                                        .font(.system(size: 14, design: .rounded))
+                                        .foregroundColor(job.isPaused ? accentColor : .secondary.opacity(0.8))
+                                }
+                                .buttonStyle(.plain)
+                                .help(job.isPaused ? "Resume this task" : "Pause this task")
+                                .accessibilityLabel(job.isPaused ? "Resume \(job.fileURL.lastPathComponent)" : "Pause \(job.fileURL.lastPathComponent)")
+                            }
+                            
+                            Button {
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                                    AppState.shared.cancelJob(id: job.id)
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 14, design: .rounded))
+                                    .foregroundColor(.secondary.opacity(0.8))
+                            }
+                            .buttonStyle(.plain)
+                            .help("Cancel this compression task")
+                            .accessibilityLabel("Cancel \(job.fileURL.lastPathComponent)")
+                        } else if job.error == "Cancelled" {
+                            Text("Cancelled")
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2.5)
+                                .background(Capsule().surfaceFill(Color.surfaceWhite(0.06, for: colorScheme)))
+                        }
+                    }
+                    .padding(9)
+                    .background {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 10)
+                                .surfaceFill(
+                                    LinearGradient(
+                                        colors: [Color.surfaceWhite(0.045, for: colorScheme), Color.surfaceWhite(0.015, for: colorScheme)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
+                                .darkControlSurface(RoundedRectangle(cornerRadius: 10), borderless: true)
+
+                            if !job.isFinished {
+                                ActiveJobLiquidProgressFill(
+                                    progress: job.progress,
+                                    accentColor: accentColor,
+                                    isPaused: job.isPaused
+                                )
+                            }
+                        }
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(
+                                colorScheme == .dark ? Color.surfaceWhite(0.07, for: colorScheme) : Color.black.opacity(0.06),
+                                lineWidth: 0.5
+                            )
+                            .allowsHitTesting(false)
+                    }
+                    .overlay(alignment: .bottom) {
+                        if !job.isFinished {
+                            Rectangle()
+                                .fill(accentColor.opacity(job.isPaused ? 0.25 : 0.40))
+                                .frame(height: 1)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
