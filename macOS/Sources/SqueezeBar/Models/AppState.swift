@@ -73,6 +73,8 @@ public final class AppState: ObservableObject {
         static let appGlassFrost = "squeezebar.appGlassFrost"
         static let floatingBallEnabled = "squeezebar.floatingBallEnabled"
         static let shakeToSummonEnabled = "squeezebar.shakeToSummonEnabled"
+        static let savedProfiles = "squeezebar.savedProfiles"
+        static let activeProfileId = "squeezebar.activeProfileId"
     }
     
     // MARK: - App Window Transparency
@@ -295,6 +297,145 @@ public final class AppState: ObservableObject {
         }
     }
     
+    // MARK: - User Compression Profiles
+    @Published public var profiles: [CompressionProfile] = []
+    @Published public var activeProfileId: UUID? {
+        didSet {
+            if let id = activeProfileId {
+                UserDefaults.standard.set(id.uuidString, forKey: Keys.activeProfileId)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Keys.activeProfileId)
+            }
+        }
+    }
+
+    public var activeProfile: CompressionProfile? {
+        guard let id = activeProfileId else { return profiles.first }
+        return profiles.first(where: { $0.id == id }) ?? profiles.first
+    }
+
+    public var hasUnsavedProfileChanges: Bool {
+        guard let current = activeProfile else { return false }
+        return !profileMatchesCurrentSettings(current)
+    }
+
+    private func profileMatchesCurrentSettings(_ profile: CompressionProfile) -> Bool {
+        abs(profile.imageQuality - imageQualitySlider) < 0.005
+            && abs(profile.imageResolutionScale - imageResolutionScale) < 0.005
+            && profile.imageFormatPolicy == imageFormatPolicy
+            && abs(profile.videoQuality - videoQualitySlider) < 0.005
+            && abs(profile.videoResolutionScale - videoResolutionScale) < 0.005
+            && profile.videoCodec == videoCodec
+            && profile.videoFramerate == videoFramerate
+            && profile.videoRemoveAudio == videoRemoveAudio
+            && profile.gifFramerate == gifFramerate
+            && profile.audioBitrate == audioBitrate
+            && profile.pdfDPI == pdfDPI
+            && abs(profile.pdfImageQuality - pdfImageQuality) < 0.005
+            && profile.pdfGrayscale == pdfGrayscale
+            && profile.pdfStripMetadata == pdfStripMetadata
+    }
+
+    public func currentSettingsSnapshot(id: UUID = UUID(), name: String) -> CompressionProfile {
+        CompressionProfile(
+            id: id,
+            name: name,
+            imageQuality: imageQualitySlider,
+            imageResolutionScale: imageResolutionScale,
+            imageFormatPolicy: imageFormatPolicy,
+            videoQuality: videoQualitySlider,
+            videoResolutionScale: videoResolutionScale,
+            videoCodec: videoCodec,
+            videoFramerate: videoFramerate,
+            videoRemoveAudio: videoRemoveAudio,
+            gifFramerate: gifFramerate,
+            audioBitrate: audioBitrate,
+            pdfDPI: pdfDPI,
+            pdfImageQuality: pdfImageQuality,
+            pdfGrayscale: pdfGrayscale,
+            pdfStripMetadata: pdfStripMetadata
+        )
+    }
+
+    public func selectProfile(_ id: UUID) {
+        guard let profile = profiles.first(where: { $0.id == id }) else { return }
+        activeProfileId = profile.id
+        imageQualitySlider = profile.imageQuality
+        imageResolutionScale = profile.imageResolutionScale
+        imageFormatPolicy = ImageFormatPolicy.available.contains(profile.imageFormatPolicy)
+            ? profile.imageFormatPolicy
+            : .preserveOriginal
+        videoQualitySlider = profile.videoQuality
+        videoResolutionScale = profile.videoResolutionScale
+        videoCodec = profile.videoCodec
+        videoFramerate = profile.videoFramerate
+        videoRemoveAudio = profile.videoRemoveAudio
+        gifFramerate = profile.gifFramerate
+        audioBitrate = profile.audioBitrate
+        pdfDPI = profile.pdfDPI
+        pdfImageQuality = profile.pdfImageQuality
+        pdfGrayscale = profile.pdfGrayscale
+        pdfStripMetadata = profile.pdfStripMetadata
+    }
+
+    @discardableResult
+    public func saveNewProfile(name: String) -> CompressionProfile {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = trimmed.isEmpty ? String(localized: "Profile \(profiles.count + 1)") : trimmed
+        let created = currentSettingsSnapshot(name: finalName)
+        profiles.append(created)
+        activeProfileId = created.id
+        saveProfiles()
+        return created
+    }
+
+    public func updateActiveProfile() {
+        guard let current = activeProfile,
+              let idx = profiles.firstIndex(where: { $0.id == current.id }) else { return }
+        profiles[idx] = currentSettingsSnapshot(id: current.id, name: current.name)
+        saveProfiles()
+    }
+
+    public func renameProfile(id: UUID, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = profiles.firstIndex(where: { $0.id == id }) else { return }
+        profiles[idx].name = trimmed
+        saveProfiles()
+    }
+
+    public func deleteProfile(id: UUID) {
+        guard profiles.count > 1 else { return }
+        profiles.removeAll { $0.id == id }
+        if activeProfileId == id, let next = profiles.first {
+            selectProfile(next.id)
+        }
+        saveProfiles()
+    }
+
+    private func saveProfiles() {
+        if let data = try? JSONEncoder().encode(profiles) {
+            UserDefaults.standard.set(data, forKey: Keys.savedProfiles)
+        }
+    }
+
+    private func loadProfiles() {
+        if let data = UserDefaults.standard.data(forKey: Keys.savedProfiles),
+           let decoded = try? JSONDecoder().decode([CompressionProfile].self, from: data),
+           !decoded.isEmpty {
+            profiles = decoded
+        } else {
+            profiles = CompressionProfile.defaults
+            saveProfiles()
+        }
+        if let rawId = UserDefaults.standard.string(forKey: Keys.activeProfileId),
+           let uuid = UUID(uuidString: rawId),
+           profiles.contains(where: { $0.id == uuid }) {
+            activeProfileId = uuid
+        } else {
+            activeProfileId = profiles.first?.id
+        }
+    }
+
     // MARK: - Automation & Target Size
     @Published public var targetSizeMode: TargetSizeMode {
         didSet {
@@ -670,6 +811,7 @@ public final class AppState: ObservableObject {
         self.totalFilesProcessed = UserDefaults.standard.integer(forKey: Keys.totalFilesProcessed)
         
         updateLaunchAtLoginStatus()
+        loadProfiles()
         loadFolders()
         loadHistory()
     }
@@ -805,7 +947,7 @@ public final class AppState: ObservableObject {
             pdfImageQuality: pdfImageQuality,
             pdfGrayscale: pdfGrayscale,
             pdfStripMetadata: pdfStripMetadata,
-            targetSizeMode: targetSizeMode,
+            targetSizeMode: .off,
             customTargetSizeMB: customTargetSizeMB,
             preserveResolutionInTargetMode: preserveResolutionInTargetMode,
             preserveAudioQualityInTargetMode: preserveAudioQualityInTargetMode,

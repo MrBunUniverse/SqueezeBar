@@ -105,21 +105,6 @@ public struct QueueItemSettingsSheet: View {
                         }
                     }
                     
-                    // MARK: - Target Size Limit
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Target Size Limit")
-                            .font(.system(size: 11, weight: .semibold, design: .rounded))
-                            .foregroundColor(.primary)
-                        
-                        HStack(spacing: 6) {
-                            targetSizeButton(title: String(localized: "Off"), mode: .off)
-                            targetSizeButton(title: String(localized: "25MB"), mode: .discord25)
-                            targetSizeButton(title: String(localized: "10MB"), mode: .email10)
-                            targetSizeButton(title: String(localized: "50MB"), mode: .discord50)
-                        }
-                        .modifier(SelectedPillDragGesture(options: [.off, .discord25, .email10, .discord50], selected: item.customTargetSizeMode) { item.customTargetSizeMode = $0 })
-                    }
-                    
                     // MARK: - Format-Specific Controls
                     if item.mediaType == .image {
                         imageFormatSection
