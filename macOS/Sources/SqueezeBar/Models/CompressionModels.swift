@@ -71,17 +71,6 @@ public enum SoundEffectTheme: String, Codable, Sendable, CaseIterable {
     case sciFiWarp = "Sci-Fi Warp"
     case heroFanfare = "Hero Fanfare"
     
-    public var icon: String {
-        switch self {
-        case .defaultGlass: return "sparkles"
-        case .arcade8Bit: return "gamecontroller.fill"
-        case .bubblePop: return "drop.fill"
-        case .hydraulicPress: return "wrench.and.screwdriver.fill"
-        case .sciFiWarp: return "bolt.horizontal.fill"
-        case .heroFanfare: return "horn.fill"
-        }
-    }
-    
     public var systemSoundName: String {
         switch self {
         case .defaultGlass: return "Glass"
@@ -185,6 +174,7 @@ public enum ImageFormatPolicy: String, Codable, Sendable, CaseIterable {
 
 // MARK: - Audio Bitrate Preference
 public enum AudioBitratePreference: String, Codable, Sendable, CaseIterable {
+    case k8 = "8 kbps (Phone Call)"
     case k16 = "16 kbps (Crushed Meme)"
     case k32 = "32 kbps (Lo-Fi Radio)"
     case k64 = "64 kbps (Voice)"
@@ -195,6 +185,7 @@ public enum AudioBitratePreference: String, Codable, Sendable, CaseIterable {
     
     public var bitrateInBps: Int {
         switch self {
+        case .k8: return 8_000
         case .k16: return 16_000
         case .k32: return 32_000
         case .k64: return 64_000
@@ -342,6 +333,20 @@ public struct CompressionResult: Identifiable, Codable, Sendable {
     public let timestamp: Date
     public let originalDimensions: String?
     public let outputDimensions: String?
+    public var skipped: Bool? = nil
+    public var savedFolderName: String? = nil
+
+    public var outcomeCaption: String? {
+        if skipped == true { return String(localized: "Already optimized — original kept, no new file saved") }
+        return savedFolderName.map { String(localized: "Saved to \($0)") }
+    }
+
+    public static func destinationFolderName(source: URL, output: URL, customOutputFolder: String?, exportToSubfolder: Bool) -> String? {
+        guard customOutputFolder?.isEmpty != false, !exportToSubfolder,
+              source.deletingLastPathComponent().standardizedFileURL != output.deletingLastPathComponent().standardizedFileURL else { return nil }
+        return output.deletingLastPathComponent().lastPathComponent
+    }
+
     public var folderId: UUID?
     
     public init(
@@ -406,6 +411,7 @@ public struct CompressionJob: Identifiable, Sendable {
     public var statusText: String
     public var isFinished: Bool
     public var error: String?
+    public var outcomeCaption: String? = nil
     public var isPaused: Bool = false
     
     /// Only long-running streaming encodes can be paused; image and PDF jobs finish too quickly to pause.

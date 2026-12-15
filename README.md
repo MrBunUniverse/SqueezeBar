@@ -1,8 +1,6 @@
 # SqueezeBar
 
-**Make your photos, videos, audio and PDFs smaller. Just drop them in.**
-
-SqueezeBar sits quietly in your menu bar (Mac) or system tray (Windows). Drag a file onto it and get a smaller copy back in seconds, ready to email, upload or share. Everything happens on your computer: your files never leave it, and nothing is tracked.
+Compress photos, videos, audio and PDFs from the macOS menu bar or Windows system tray. Drop in a file to save a smaller copy, or queue several files and adjust the settings for each one.
 
 ## Download
 
@@ -12,23 +10,31 @@ SqueezeBar sits quietly in your menu bar (Mac) or system tray (Windows). Drag a 
   <a href="https://github.com/MrBunUniverse/SqueezeBar/releases/download/v1.1.0/SqueezeBar-windows-arm64.zip"><img src="docs/button-windows-arm64.svg" alt="Download for Windows ARM64" height="56"></a>
 </p>
 
-**Mac:** open the download and drag SqueezeBar to Applications. Needs macOS 26 or later. The first time you open it, macOS says it can't check the app for malicious software; choose **Done**, then open **System Settings → Privacy & Security**, scroll down and click **Open Anyway** next to SqueezeBar.  
-**Windows:** unzip the download anywhere and double-click `SqueezeBar.exe`. There's nothing to install. Windows may show a "protected your PC" notice the first time; choose **More info**, then **Run anyway**.
+- **macOS 26 or later** — Open the disk image and drag SqueezeBar to Applications.
+- **Windows 11** — Choose x64 for Intel or AMD, or ARM64 for Windows on Arm. Extract the ZIP and run `SqueezeBar.exe`.
 
-Looking for an older version? See [Releases](../../releases).
+The Mac button follows the latest release. The Windows buttons point to [v1.1.0](https://github.com/MrBunUniverse/SqueezeBar/releases/tag/v1.1.0), the latest Windows build.
 
-## What it does
+<details>
+<summary>If the app is blocked on first launch</summary>
 
-- **Drop and done**: drag in files and get smaller copies next to the originals.
-- **Pick a size**: aim for 2, 10, 25 or 50 MB (handy for email and chat limits), choose your own, or fine-tune the quality yourself.
-- **Works on almost anything**: photos (HEIC, WebP, AVIF, JPEG), videos (including GIF export), audio and PDFs.
-- **Your way**: use the menu bar, a floating drop target (Mac), right-click in Finder or Explorer, the clipboard, or a watched folder that compresses new files automatically.
-- **See the difference**: compare before and after, and track how much space you've saved (Mac).
+Only continue if you trust the download.
 
-## Private by design
+- On macOS, dismiss the warning, then open **System Settings → Privacy & Security** and click **Open Anyway** next to SqueezeBar.
+- On Windows, select **More info**, then **Run anyway**.
 
-No accounts, no uploads, no telemetry. Free, with every feature included.
+</details>
+
+## Features
+
+- Set a target file size for an upload limit, or choose the quality yourself.
+- Paste files from the clipboard, use Finder or File Explorer, or watch a folder for new files.
+- On Mac, drop files onto a floating target, compare the result with the original and see how much space you saved.
+
+## Privacy
+
+SqueezeBar compresses files on your computer without uploading them. On macOS, automatic update checks contact GitHub and are off by default.
 
 ## License
 
-GPLv3. See [LICENSE](LICENSE).
+[GNU General Public License v3.0](LICENSE)

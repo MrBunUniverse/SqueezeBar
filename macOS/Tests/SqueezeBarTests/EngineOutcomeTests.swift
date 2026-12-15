@@ -38,7 +38,9 @@ final class EngineOutcomeTests: XCTestCase {
         let resultsBefore = AppState.shared.recentResults.count
         await MediaCompressionEngine.shared.processDroppedURLs([src])
         XCTAssertEqual(try contents(), ["noise.jpg"], "no bigger copy and no partial file left behind")
-        XCTAssertEqual(AppState.shared.recentResults.count, resultsBefore)
+        XCTAssertEqual(AppState.shared.recentResults.count, resultsBefore + 1)
+        XCTAssertEqual(AppState.shared.recentResults.first?.skipped, true)
+        XCTAssertEqual(AppState.shared.recentResults.first?.outputURL, src)
         XCTAssertFalse(AppState.shared.failedJobs.contains { $0.fileName == "noise.jpg" }, "not reported as a failure")
     }
 

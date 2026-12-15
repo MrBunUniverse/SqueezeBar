@@ -5,39 +5,179 @@ import QuickLookThumbnailing
 import ImageIO
 import AVFoundation
 import PDFKit
+import os
 
-private func loadDroppedFileURLs(from providers: [NSItemProvider], completion: @escaping ([URL]) -> Void) {
-    var urls: [URL] = []
-    let lock = NSLock()
+let droppedFileURLTypes: [UTType] = [.fileURL, .url]
+
+@MainActor
+func loadDroppedFileURLs(from providers: [NSItemProvider], completion: @escaping @MainActor ([URL]) -> Void) {
+    let urls = OSAllocatedUnfairLock(initialState: [URL]())
     let group = DispatchGroup()
 
-    for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+    for provider in providers {
+        guard let type = droppedFileURLTypes.first(where: {
+            provider.hasItemConformingToTypeIdentifier($0.identifier)
+        }) else { continue }
+
         group.enter()
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+        provider.loadItem(forTypeIdentifier: type.identifier, options: nil) { @Sendable item, _ in
             defer { group.leave() }
-            let url = item as? URL ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+            let url = item as? URL
+                ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+                ?? (item as? String).flatMap { URL(string: $0) }
             guard let url, url.isFileURL else { return }
-            lock.lock()
-            urls.append(url)
-            lock.unlock()
+            urls.withLock { $0.append(url) }
         }
     }
 
     group.notify(queue: .main) {
-        completion(urls)
+        let collectedURLs = urls.withLock { $0 }
+        if collectedURLs.isEmpty { AppState.shared.reportNoSupportedFiles(urls: []) }
+        completion(collectedURLs)
+    }
+}
+
+enum SurfaceOpacity {
+    static let minimum = 0.45
+
+    static func value(for transparency: Double) -> Double {
+        1 - transparency * (1 - minimum)
+    }
+}
+
+private struct SurfaceOpacityKey: EnvironmentKey {
+    static let defaultValue = 1.0
+}
+
+extension EnvironmentValues {
+    var surfaceOpacity: Double {
+        get { self[SurfaceOpacityKey.self] }
+        set { self[SurfaceOpacityKey.self] = newValue }
+    }
+}
+
+private struct SurfaceFill<S: Shape, Style: ShapeStyle>: View {
+    @Environment(\.surfaceOpacity) private var opacity
+    let shape: S
+    let style: Style
+
+    var body: some View {
+        shape.fill(style).opacity(opacity)
+    }
+}
+
+extension Shape {
+    func surfaceFill<Style: ShapeStyle>(_ style: Style) -> some View {
+        SurfaceFill(shape: self, style: style)
+    }
+}
+
+private extension Color {
+    static func surfaceWhite(_ opacity: Double, for scheme: ColorScheme) -> Color {
+        Color.white.opacity(scheme == .dark ? opacity * 0.68 : opacity)
+    }
+}
+
+private struct DarkControlSurface<S: InsettableShape>: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
+    let shape: S
+    var enabled = true
+    var dash: [CGFloat] = []
+    var highlighted = false
+    var borderless = false
+    var behindContent = false
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if !behindContent { surface }
+            }
+            .background {
+                if behindContent { surface }
+            }
+            .onHover { isHovered = $0 }
+    }
+
+    @ViewBuilder private var surface: some View {
+        if colorScheme == .dark && enabled {
+            shape.surfaceFill(Color(white: (isHovered || highlighted) ? 0.14 : 0.10))
+                .overlay {
+                    if !borderless {
+                        shape.strokeBorder(
+                            LinearGradient(colors: [.white.opacity(0.05), .white.opacity(0.02)], startPoint: .top, endPoint: .bottom),
+                            style: StrokeStyle(lineWidth: 0.5, dash: dash)
+                        )
+                    }
+                }
+                .shadow(color: .black.opacity(0.20), radius: 3.5, y: 1)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private extension View {
+    func darkControlSurface<S: InsettableShape>(_ shape: S, enabled: Bool = true, dash: [CGFloat] = [], highlighted: Bool = false, borderless: Bool = false, behindContent: Bool = false) -> some View {
+        modifier(DarkControlSurface(shape: shape, enabled: enabled, dash: dash, highlighted: highlighted, borderless: borderless, behindContent: behindContent))
+    }
+}
+
+struct DetachedGlassRim: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 24)
+        ZStack {
+            if colorScheme == .dark {
+                shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 4)
+                    .blur(radius: 3)
+                    .mask(LinearGradient(colors: [.white, .clear], startPoint: .top, endPoint: .center))
+                    .clipShape(shape)
+            }
+            shape.strokeBorder(
+                LinearGradient(
+                    colors: [.white.opacity(colorScheme == .dark ? 0.35 : 0.18),
+                             .white.opacity(colorScheme == .dark ? 0.05 : 0.025)],
+                    startPoint: .top, endPoint: .bottom
+                ),
+                lineWidth: 1
+            )
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+private struct FormatDrawerHeight: ViewModifier, Animatable {
+    var height: CGFloat
+
+    var animatableData: CGFloat {
+        get { height }
+        set { height = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content.frame(height: max(0, height), alignment: .top)
     }
 }
 
 public struct QuickPopoverView: View {
+    @ObservedObject private var updates = UpdateChecker.shared
     @EnvironmentObject var state: AppState
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     // Shows job progress (header, activity list), so it has to observe the job board directly.
     @ObservedObject private var jobs = AppState.shared.jobs
     public var isDetachedWindow: Bool = false
-    @State private var selectedTab: PopoverTab = .activity
+    /// A hidden window drops its SwiftUI tree (HostedPopoverRoot), so the chosen tab is kept here for the reopen.
+    private static var lastTab: PopoverTab = .activity
+    @State private var selectedTab: PopoverTab = QuickPopoverView.lastTab
+
     @State private var isWindowDropTargeted: Bool = false
-    @State private var isAppearanceExpanded = false
     @State private var activeFormatCategory: MediaFormatCategory = .images
     @State private var isFormatDrawerExpanded: Bool = false
+    @State private var formatDrawerHeight: CGFloat = 0
+    @State private var isFormatDrawerDisabled: Bool = true
+    private let activitySectionSpacing: CGFloat = 14
     
     // Project Folders & Batch Edit State
     @State private var isEditMode: Bool = false
@@ -52,7 +192,6 @@ public struct QuickPopoverView: View {
     // Liquid Glass Collective Hover States (Apple-like Focus Bounce)
     @State private var hoveredTargetLimitMode: TargetSizeMode? = nil
     @State private var hoveredUIScaleOption: UIScaleOption? = nil
-    @State private var soundThemeLiquidDirection = PillLiquidDirection.leadingToTrailing
     
     enum PopoverTab: String, CaseIterable {
         case activity = "Activity"
@@ -97,16 +236,16 @@ public struct QuickPopoverView: View {
         .frame(minWidth: state.uiScale.baseWidth - 20, maxWidth: .infinity, minHeight: state.uiScale.baseHeight - 40, maxHeight: .infinity)
         .background(
             ZStack {
-                RoundedRectangle(cornerRadius: isDetachedWindow ? 14 : 0)
+                RoundedRectangle(cornerRadius: isDetachedWindow ? 24 : 0)
                     .fill(Color(nsColor: .windowBackgroundColor).opacity(1 - state.appTransparency))
                     .allowsHitTesting(false)
 
-                RoundedRectangle(cornerRadius: isDetachedWindow ? 14 : 0)
+                RoundedRectangle(cornerRadius: isDetachedWindow ? 24 : 0)
                     .fill(Color.black.opacity(0.35 * state.appTransparency))
                     .allowsHitTesting(false)
 
                 if state.appGlassFrost > 0 {
-                    RoundedRectangle(cornerRadius: isDetachedWindow ? 14 : 0)
+                    RoundedRectangle(cornerRadius: isDetachedWindow ? 24 : 0)
                         .fill(.ultraThinMaterial)
                         .opacity(state.appGlassFrost)
                         .allowsHitTesting(false)
@@ -114,31 +253,30 @@ public struct QuickPopoverView: View {
 
                 if #available(macOS 26.0, *) {
                     Color.clear
-                        .glassEffect(.clear.tint(Color.black.opacity(0.3)), in: RoundedRectangle(cornerRadius: isDetachedWindow ? 14 : 0))
+                        .glassEffect(.clear.tint(Color.black.opacity(0.12)), in: RoundedRectangle(cornerRadius: isDetachedWindow ? 24 : 0))
                         .allowsHitTesting(false)
                 }
 
-                if state.appGlassDepth > 0 {
-                    RoundedRectangle(cornerRadius: isDetachedWindow ? 14 : 0)
-                        .fill(LinearGradient(
-                            colors: [.white.opacity(0.16), .clear, .black.opacity(0.32)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ))
-                        .opacity(state.appGlassDepth)
+                if colorScheme == .dark {
+                    RoundedRectangle(cornerRadius: isDetachedWindow ? 24 : 0)
+                        .fill(Color.black.opacity(0.32 * (1 - state.appTransparency * 0.4)))
                         .allowsHitTesting(false)
+                }
+
+                if isDetachedWindow {
+                    DetachedGlassRim()
                 }
 
                 if isWindowDropTargeted {
-                    RoundedRectangle(cornerRadius: isDetachedWindow ? 14 : 0)
+                    RoundedRectangle(cornerRadius: isDetachedWindow ? 24 : 0)
                         .strokeBorder(state.accentColor, lineWidth: 2.5)
                         .background(state.accentColor.opacity(0.10))
                 }
             }
         )
-        .clipShape(RoundedRectangle(cornerRadius: isDetachedWindow ? 14 : 0))
+        .clipShape(RoundedRectangle(cornerRadius: isDetachedWindow ? 24 : 0))
         .ignoresSafeArea()
-        .onDrop(of: [.fileURL], isTargeted: $isWindowDropTargeted) { providers in
+        .onDrop(of: droppedFileURLTypes, isTargeted: $isWindowDropTargeted) { providers in
             extractAndProcess(providers: providers)
         }
         .overlay(alignment: .top) {
@@ -182,12 +320,26 @@ public struct QuickPopoverView: View {
             .allowsHitTesting(false)
         )
         .font(.system(.body, design: .rounded))
+        .environment(\.surfaceOpacity, SurfaceOpacity.value(for: state.appTransparency))
     }
     
     private var innerMainContent: some View {
         VStack(spacing: 0) {
             // Header Bar
             headerView
+            if let release = updates.bannerRelease {
+                HStack {
+                    Text("Version \(release.tag_name) is available")
+                    Spacer()
+                    Button("View update") {
+                        if let url = release.trustedURL { NSWorkspace.shared.open(url) }
+                    }
+                    Button("Later") { updates.dismiss() }
+                }
+                .font(.system(size: 11, design: .rounded))
+                .padding(10)
+                .accessibilityElement(children: .contain)
+            }
             
             Divider()
                 .opacity(0.3)
@@ -197,12 +349,12 @@ public struct QuickPopoverView: View {
             
             // Tab Content
             ScrollView(.vertical, showsIndicators: true) {
-                VStack(spacing: 14) {
+                VStack(spacing: activitySectionSpacing) {
                     if selectedTab == .activity {
-                        statsSummaryCard
-                        
-                        // Active Format Configuration Deck (Sliders, Quality, Resolution, Target Size, Codecs)
-                        activeFormatSettingsDeck
+                        VStack(spacing: 0) {
+                            statsSummaryCard
+                            activeFormatSettingsDeck
+                        }
                         
                         if !jobs.activeJobs.isEmpty {
                             activeQueueSection
@@ -217,6 +369,7 @@ public struct QuickPopoverView: View {
                         settingsSection
                     }
                 }
+                .animation(.easeInOut(duration: 0.15), value: selectedTab)
                 .padding(.horizontal, 18)
                 .padding(.top, 8)
                 .padding(.bottom, 18)
@@ -264,6 +417,8 @@ public struct QuickPopoverView: View {
                 .font(.system(size: 11, weight: .regular, design: .rounded))
                 .foregroundColor(.secondary)
             }
+            // Static title: let clicks through to the window drag handle behind the header.
+            .allowsHitTesting(false)
             
             Spacer()
             
@@ -310,6 +465,8 @@ public struct QuickPopoverView: View {
         .padding(.trailing, 18)
         .padding(.top, isDetached ? 16 : 14)
         .padding(.bottom, 12)
+        // The detached window is dragged by its header (isMovableByWindowBackground is off, see FloatingDropWindow).
+        .background { if isDetachedWindow { WindowDragHandle() } }
     }
     
     // MARK: - Tab Selector
@@ -319,27 +476,32 @@ public struct QuickPopoverView: View {
             tabButton(.settings, title: "Settings", icon: "gearshape", selectedIcon: "gearshape.fill")
                 .help("App & Theme Settings")
         }
+        .modifier(SelectedPillDragGesture(options: PopoverTab.allCases, selected: selectedTab, style: .tab) { selectTab($0) })
         .padding(2)
         .background(
             Capsule()
-                .fill(Color.black.opacity(0.24))
-                .overlay(Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5))
+                .surfaceFill(Color.black.opacity(colorScheme == .dark ? 0.34 : 0.24))
+                .overlay(Capsule().strokeBorder(Color.surfaceWhite(0.08, for: colorScheme), lineWidth: 0.5))
         )
+        .clipShape(Capsule())
         .padding(.horizontal, 18)
         .padding(.top, 8)
         .padding(.bottom, 4)
     }
 
+    private func selectTab(_ tab: PopoverTab) {
+        selectedTab = tab
+        Self.lastTab = tab
+        if tab == .settings {
+            FloatingDropWindowController.shared.ensureMinimumDimensions(width: 490, height: 660)
+            StatusBarController.sharedInstance?.ensurePopoverDimensions(width: 490, height: 660)
+        }
+    }
+
     private func tabButton(_ tab: PopoverTab, title: LocalizedStringKey, icon: String, selectedIcon: String) -> some View {
         let isSelected = selectedTab == tab
         return Button {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
-                selectedTab = tab
-                if tab == .settings {
-                    FloatingDropWindowController.shared.ensureMinimumDimensions(width: 490, height: 660)
-                    StatusBarController.sharedInstance?.ensurePopoverDimensions(width: 490, height: 660)
-                }
-            }
+            selectTab(tab)
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: isSelected ? selectedIcon : icon)
@@ -347,18 +509,12 @@ public struct QuickPopoverView: View {
                 Text(title)
                     .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium, design: .rounded))
             }
-            .foregroundColor(isSelected ? .white : .secondary)
             .frame(maxWidth: .infinity, minHeight: 28)
-            .background {
-                if isSelected {
-                    Capsule()
-                        .fill(Color.white.opacity(0.16))
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5))
-                }
-            }
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(LiquidPillPressStyle())
+        .liquidPillOption(tab)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     // MARK: - Live Format Selector Cards (Images, Video, Audio, PDF)
@@ -376,13 +532,11 @@ public struct QuickPopoverView: View {
         let isExpanded = activeFormatCategory == category && isFormatDrawerExpanded
 
         return Button {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                if isExpanded {
-                    isFormatDrawerExpanded = false
-                } else {
-                    activeFormatCategory = category
-                    isFormatDrawerExpanded = true
-                }
+            if isExpanded {
+                isFormatDrawerExpanded = false
+            } else {
+                activeFormatCategory = category
+                isFormatDrawerExpanded = true
             }
         } label: {
             LiveProfileGlowCard(accentColor: .white, isSelected: isExpanded) {
@@ -560,6 +714,9 @@ public struct QuickPopoverView: View {
                             .foregroundColor(.primary)
                             .lineLimit(1)
                         
+                        if let caption = job.outcomeCaption {
+                            Text(caption).font(.system(size: 11)).foregroundColor(.secondary)
+                        }
                         Text(job.statusText)
                             .font(.system(size: 11, design: .rounded))
                             .foregroundColor(job.error == "Cancelled" || job.isFinished || job.isPaused ? .secondary : state.accentColor)
@@ -621,48 +778,50 @@ public struct QuickPopoverView: View {
                             .foregroundColor(.secondary)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2.5)
-                            .background(Capsule().fill(Color.white.opacity(0.06)))
+                            .background(Capsule().surfaceFill(Color.surfaceWhite(0.06, for: colorScheme)))
                     }
                 }
                 .padding(9)
-                .background(
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            // Base Glass Card
-                            RoundedRectangle(cornerRadius: 10)
-                                .fill(
-                                    LinearGradient(
-                                        colors: [Color.white.opacity(0.045), Color.white.opacity(0.015)],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    )
+                .background {
+                    ZStack {
+                        // Base Glass Card matching Recent row surface aesthetic
+                        RoundedRectangle(cornerRadius: 10)
+                            .surfaceFill(
+                                LinearGradient(
+                                    colors: [Color.surfaceWhite(0.045, for: colorScheme), Color.surfaceWhite(0.015, for: colorScheme)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
                                 )
-                            
-                            // Unified Light Opacity Progress Fill Across Card
-                            if !job.isFinished {
-                                RoundedRectangle(cornerRadius: 10)
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [
-                                                state.accentColor.opacity(0.22),
-                                                state.accentColor.opacity(0.12)
-                                            ],
-                                            startPoint: .leading,
-                                            endPoint: .trailing
-                                        )
-                                    )
-                                    .frame(width: max(0, geo.size.width * CGFloat(min(1.0, max(0.0, job.progress)))))
-                                    .animation(.linear(duration: 0.2), value: job.progress)
-                            }
+                            )
+                            .darkControlSurface(RoundedRectangle(cornerRadius: 10), borderless: true)
+
+                        // Liquid progress fill under row content
+                        if !job.isFinished {
+                            ActiveJobLiquidProgressFill(
+                                progress: job.progress,
+                                accentColor: state.accentColor,
+                                isPaused: job.isPaused
+                            )
                         }
                     }
-                )
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
                 .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(
+                            colorScheme == .dark ? Color.surfaceWhite(0.07, for: colorScheme) : Color.black.opacity(0.06),
+                            lineWidth: 0.5
+                        )
+                        .allowsHitTesting(false)
+                }
                 .overlay(alignment: .bottom) {
                     if !job.isFinished {
                         Rectangle()
-                            .fill(state.accentColor.opacity(0.45))
+                            .fill(state.accentColor.opacity(job.isPaused ? 0.25 : 0.40))
                             .frame(height: 1)
+                            .allowsHitTesting(false)
                     }
                 }
             }
@@ -705,11 +864,12 @@ public struct QuickPopoverView: View {
             .frame(maxWidth: .infinity, minHeight: 40)
             .background(
                 RoundedRectangle(cornerRadius: 10)
-                    .fill(isDropTargeted ? state.accentColor.opacity(0.10) : Color.white.opacity(0.03))
+                    .surfaceFill(isDropTargeted ? state.accentColor.opacity(0.10) : Color.surfaceWhite(0.03, for: colorScheme))
+                    .darkControlSurface(RoundedRectangle(cornerRadius: 10), enabled: !isDropTargeted, dash: [4])
                     .overlay(
                         RoundedRectangle(cornerRadius: 10)
                             .strokeBorder(
-                                isDropTargeted ? state.accentColor.opacity(0.7) : Color.white.opacity(0.12),
+                                isDropTargeted ? state.accentColor.opacity(0.7) : (colorScheme == .dark ? .clear : Color.surfaceWhite(0.12, for: colorScheme)),
                                 style: StrokeStyle(lineWidth: isDropTargeted ? 1.5 : 1, dash: isDropTargeted ? [] : [4])
                             )
                     )
@@ -718,7 +878,7 @@ public struct QuickPopoverView: View {
         }
         .buttonStyle(.plain)
         .help("Drop files here, or click to choose files to compress")
-        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+        .onDrop(of: droppedFileURLTypes, isTargeted: $isDropTargeted) { providers in
             extractAndProcess(providers: providers)
         }
     }
@@ -769,6 +929,7 @@ public struct QuickPopoverView: View {
                         .contentShape(Rectangle())
                 }
                 .menuStyle(.borderlessButton)
+                .background(Color.clear.darkControlSurface(RoundedRectangle(cornerRadius: 7)))
                 .help("Recent actions")
                 .accessibilityLabel("Recent actions")
 
@@ -787,7 +948,8 @@ public struct QuickPopoverView: View {
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2.5)
                             .background(
-                                Capsule().fill(isEditMode ? state.accentColor : Color.white.opacity(0.06))
+                                Capsule().surfaceFill(isEditMode ? state.accentColor : Color.surfaceWhite(0.06, for: colorScheme))
+                                    .darkControlSurface(Capsule(), enabled: !isEditMode)
                             )
                     }
                     .buttonStyle(.plain)
@@ -900,6 +1062,7 @@ public struct QuickPopoverView: View {
                     .background(Capsule().fill(state.accentColor))
                 }
                 .buttonStyle(.plain)
+                .disabled(!state.recentResults.contains { selectedResultIds.contains($0.id) && $0.skipped != true })
                 
                 // Move to Folder Menu
                 Menu {
@@ -921,7 +1084,7 @@ public struct QuickPopoverView: View {
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
-                    .background(Capsule().fill(Color.white.opacity(0.08)))
+                    .background(Capsule().surfaceFill(Color.surfaceWhite(0.08, for: colorScheme)))
                 }
                 .menuStyle(.borderlessButton)
                 
@@ -947,8 +1110,8 @@ public struct QuickPopoverView: View {
         .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(Color.white.opacity(0.04))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5))
+                .surfaceFill(Color.surfaceWhite(0.04, for: colorScheme))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.surfaceWhite(0.08, for: colorScheme), lineWidth: 0.5))
         )
     }
     
@@ -999,14 +1162,14 @@ public struct QuickPopoverView: View {
     private var batchRenameModal: some View {
         let previewExample1 = renamePattern.replacingOccurrences(of: "{index}", with: "1").replacingOccurrences(of: "{i}", with: "1").replacingOccurrences(of: "#", with: "1")
         let previewExample2 = renamePattern.replacingOccurrences(of: "{index}", with: "2").replacingOccurrences(of: "{i}", with: "2").replacingOccurrences(of: "#", with: "2")
-        let selectedItems = state.recentResults.filter { selectedResultIds.contains($0.id) }
+        let selectedItems = state.recentResults.filter { selectedResultIds.contains($0.id) && $0.skipped != true }
         let ext1 = selectedItems.first?.outputURL.pathExtension ?? ""
         let ext2 = (selectedItems.dropFirst().first ?? selectedItems.first)?.outputURL.pathExtension ?? ext1
         let dotExt1 = ext1.isEmpty ? "" : ".\(ext1)"
         let dotExt2 = ext2.isEmpty ? "" : ".\(ext2)"
         
         return VStack(alignment: .leading, spacing: 12) {
-            Text("Batch Format Rename (\(selectedResultIds.count) files)")
+            Text("Batch Format Rename (\(selectedItems.count) files)")
                 .font(.system(size: 13, weight: .bold, design: .rounded))
             
             Text("Enter a format pattern. Use '#' or '{index}' for auto-incrementing numbers.")
@@ -1032,7 +1195,7 @@ public struct QuickPopoverView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.04)))
+                .background(RoundedRectangle(cornerRadius: 6).surfaceFill(Color.white.opacity(0.04)))
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(state.accentColor.opacity(0.3), lineWidth: 0.5))
             }
             
@@ -1045,7 +1208,7 @@ public struct QuickPopoverView: View {
                 .buttonStyle(.plain)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                .background(Capsule().fill(Color.white.opacity(0.06)))
+                .background(Capsule().surfaceFill(Color.white.opacity(0.06)))
                 
                 Button("Optimized_{index}") {
                     renamePattern = "Optimized_{index}"
@@ -1054,7 +1217,7 @@ public struct QuickPopoverView: View {
                 .buttonStyle(.plain)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                .background(Capsule().fill(Color.white.opacity(0.06)))
+                .background(Capsule().surfaceFill(Color.white.opacity(0.06)))
             }
             
             HStack(spacing: 10) {
@@ -1132,11 +1295,12 @@ public struct QuickPopoverView: View {
                 .padding(14)
                 .background(
                     RoundedRectangle(cornerRadius: 12)
-                        .fill(isDropTargeted ? state.accentColor.opacity(0.10) : Color.white.opacity(0.02))
+                        .surfaceFill(isDropTargeted ? state.accentColor.opacity(0.10) : Color.surfaceWhite(0.02, for: colorScheme))
+                        .darkControlSurface(RoundedRectangle(cornerRadius: 12), enabled: !isDropTargeted, dash: [4])
                         .overlay(
                             RoundedRectangle(cornerRadius: 12)
                                 .strokeBorder(
-                                    isDropTargeted ? state.accentColor.opacity(0.7) : Color.white.opacity(0.12),
+                                    isDropTargeted ? state.accentColor.opacity(0.7) : (colorScheme == .dark ? .clear : Color.surfaceWhite(0.12, for: colorScheme)),
                                     style: StrokeStyle(lineWidth: isDropTargeted ? 1.5 : 1, dash: isDropTargeted ? [] : [4])
                                 )
                         )
@@ -1146,7 +1310,7 @@ public struct QuickPopoverView: View {
             .buttonStyle(.plain)
             .help("Drop files here, or click to choose files to compress")
             .animation(.spring(response: 0.28, dampingFraction: 0.72), value: isDropTargeted)
-            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            .onDrop(of: droppedFileURLTypes, isTargeted: $isDropTargeted) { providers in
                 extractAndProcess(providers: providers)
             }
 
@@ -1199,14 +1363,14 @@ public struct QuickPopoverView: View {
                 .padding(.vertical, 10)
                 .background(
                     RoundedRectangle(cornerRadius: 10)
-                        .fill(isQueueDropTargeted ? state.accentColor.opacity(0.12) : Color.white.opacity(0.04))
+                        .surfaceFill(isQueueDropTargeted ? state.accentColor.opacity(0.12) : Color.surfaceWhite(0.04, for: colorScheme))
                         .overlay(
                             RoundedRectangle(cornerRadius: 10)
                                 .strokeBorder(isQueueDropTargeted ? state.accentColor.opacity(0.8) : Color.clear, lineWidth: 1.5)
                         )
                 )
                 .animation(.spring(response: 0.28, dampingFraction: 0.72), value: isQueueDropTargeted)
-                .onDrop(of: [.fileURL], isTargeted: $isQueueDropTargeted) { providers in
+                .onDrop(of: droppedFileURLTypes, isTargeted: $isQueueDropTargeted) { providers in
                     extractAndAddToQueue(providers: providers)
                 }
             } else {
@@ -1281,17 +1445,17 @@ public struct QuickPopoverView: View {
             .padding(.vertical, 6)
             .background(
                 RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(Color.white.opacity(0.08), style: StrokeStyle(lineWidth: 1, dash: [3]))
+                    .strokeBorder(Color.surfaceWhite(0.08, for: colorScheme), style: StrokeStyle(lineWidth: 1, dash: [3]))
             )
-            .onDrop(of: [.fileURL], isTargeted: $isQueueDropTargeted) { providers in
+            .onDrop(of: droppedFileURLTypes, isTargeted: $isQueueDropTargeted) { providers in
                 extractAndAddToQueue(providers: providers)
             }
         }
         .padding(10)
         .background(
             RoundedRectangle(cornerRadius: 12)
-                .fill(Color.white.opacity(0.025))
-                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5))
+                .surfaceFill(Color.surfaceWhite(0.025, for: colorScheme))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.surfaceWhite(0.08, for: colorScheme), lineWidth: 0.5))
         )
     }
     
@@ -1325,75 +1489,104 @@ public struct QuickPopoverView: View {
         )
     }
     
+    static func formatDrawerAnimation(reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .timingCurve(0.32, 0.0, 0.20, 1.0, duration: 0.40)
+    }
+
     // MARK: - Active Format Configuration Deck (Activity Tab Collapsible Drawer)
-    @ViewBuilder
     private var activeFormatSettingsDeck: some View {
-        if isFormatDrawerExpanded {
-            VStack(spacing: 8) {
-                // Header with Format Badge & Done Collapse Button
-                HStack(spacing: 6) {
-                    HStack(spacing: 5) {
-                        Image(systemName: activeFormatCategory == .images ? "photo" : (activeFormatCategory == .videos ? "film" : (activeFormatCategory == .audio ? "waveform" : "doc.text.fill")))
-                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                            .foregroundColor(formatAccentColor(for: activeFormatCategory))
-                        Text("\(activeFormatCategory.displayName) Settings")
-                            .font(.system(size: 13, weight: .semibold, design: .rounded))
-                            .foregroundColor(.primary)
+        let isExpanded = isFormatDrawerExpanded
+        return formatSettingsContent
+            .padding(.top, activitySectionSpacing)
+            .fixedSize(horizontal: false, vertical: true)
+            // Measure at the available width, independently of the animated viewport.
+            .onGeometryChange(for: CGFloat.self) { geometry in
+                isExpanded ? geometry.size.height : 0
+            } action: { height in
+                withAnimation(Self.formatDrawerAnimation(reduceMotion: reduceMotion), completionCriteria: .logicallyComplete) {
+                    formatDrawerHeight = height
+                } completion: {
+                    if !isFormatDrawerExpanded {
+                        isFormatDrawerDisabled = true
                     }
-                    
-                    Spacer()
-                    
-                    Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                            isFormatDrawerExpanded = false
-                        }
-                    } label: {
-                        HStack(spacing: 3.5) {
-                            Text("Done")
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                            Image(systemName: "chevron.up")
-                                .font(.system(size: 8, weight: .bold, design: .rounded))
-                        }
-                        .foregroundColor(Color.primary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            Capsule()
-                                .fill(Color.white.opacity(0.10))
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
-                                )
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .help("Collapse Format Controls")
-                }
-                .padding(.horizontal, 2)
-                
-                if activeFormatCategory == .images {
-                    imageSettingsCard
-                } else if activeFormatCategory == .videos {
-                    videoSettingsCard
-                } else if activeFormatCategory == .audio {
-                    audioSettingsCard
-                } else if activeFormatCategory == .pdf {
-                    pdfSettingsCard
                 }
             }
-            .padding(10)
-            .background(
+            .onChange(of: isFormatDrawerExpanded) { _, expanded in
+                if expanded {
+                    isFormatDrawerDisabled = false
+                }
+            }
+            .modifier(FormatDrawerHeight(height: formatDrawerHeight))
+            .background {
                 RoundedRectangle(cornerRadius: 12)
-                    .fill(Color.black.opacity(0.25))
+                    .surfaceFill(Color.black.opacity(colorScheme == .dark ? 0.34 : 0.25))
                     .overlay(
                         RoundedRectangle(cornerRadius: 12)
-                            .strokeBorder(Color.white.opacity(0.07), lineWidth: 0.5)
+                            .strokeBorder(Color.surfaceWhite(0.07, for: colorScheme), lineWidth: 0.5)
                     )
-            )
-            .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
-        }
+                    .padding(.top, activitySectionSpacing)
+            }
+            .clipped()
+            .contentShape(Rectangle())
+            .allowsHitTesting(isExpanded)
+            .disabled(isFormatDrawerDisabled)
+            .accessibilityHidden(!isExpanded)
     }
-    
+
+    private var formatSettingsContent: some View {
+        VStack(spacing: 8) {
+            // Header with Format Badge & Done Collapse Button
+            HStack(spacing: 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: activeFormatCategory == .images ? "photo" : (activeFormatCategory == .videos ? "film" : (activeFormatCategory == .audio ? "waveform" : "doc.text.fill")))
+                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                        .foregroundColor(formatAccentColor(for: activeFormatCategory))
+                    Text("\(activeFormatCategory.displayName) Settings")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundColor(.primary)
+                }
+
+                Spacer()
+
+                Button {
+                    isFormatDrawerExpanded = false
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Text("Done")
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 8, weight: .bold, design: .rounded))
+                    }
+                    .foregroundColor(Color.primary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule()
+                            .surfaceFill(Color.surfaceWhite(0.10, for: colorScheme))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.surfaceWhite(0.18, for: colorScheme), lineWidth: 0.5)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Collapse Format Controls")
+            }
+            .padding(.horizontal, 2)
+
+            if activeFormatCategory == .images {
+                imageSettingsCard
+            } else if activeFormatCategory == .videos {
+                videoSettingsCard
+            } else if activeFormatCategory == .audio {
+                audioSettingsCard
+            } else if activeFormatCategory == .pdf {
+                pdfSettingsCard
+            }
+        }
+        .padding(10)
+    }
+
     private func formatAccentColor(for category: MediaFormatCategory) -> Color {
         return state.accentColor
     }
@@ -1460,7 +1653,6 @@ public struct QuickPopoverView: View {
             let manualSelected = state.targetSizeMode == .off
             let manualWidth = baseWidth * (manualSelected ? 1.28 : 0.62)
             let otherWidth = (available - manualWidth) / CGFloat(modes.count - 1)
-            let pillWidths = modes.map { $0 == .off ? manualWidth : otherWidth }
 
             HStack(spacing: spacing) {
                 ForEach(modes, id: \.self) { mode in
@@ -1501,9 +1693,7 @@ public struct QuickPopoverView: View {
             }
             .modifier(SelectedPillDragGesture(
                 options: modes,
-                selected: state.targetSizeMode,
-                spacing: spacing,
-                optionWidths: pillWidths
+                selected: state.targetSizeMode
             ) { mode in
                 state.targetSizeMode = mode
             })
@@ -1607,8 +1797,7 @@ public struct QuickPopoverView: View {
                 }
                 .modifier(SelectedPillDragGesture(
                     options: QualityPreset.allCases,
-                    selected: state.imageQualityPreset,
-                    spacing: 4
+                    selected: state.imageQualityPreset
                 ) { preset in
                     state.imageQualityPreset = preset
                 })
@@ -1654,8 +1843,7 @@ public struct QuickPopoverView: View {
                 }
                 .modifier(SelectedPillDragGesture(
                     options: scales,
-                    selected: scales.first { abs(state.imageResolutionScale - $0) < 0.01 },
-                    spacing: 4
+                    selected: scales.first { abs(state.imageResolutionScale - $0) < 0.01 }
                 ) { scale in
                     state.imageResolutionScale = scale
                 })
@@ -1673,7 +1861,6 @@ public struct QuickPopoverView: View {
                     let available = proxy.size.width - spacing * CGFloat(policies.count - 1)
                     let selectedWidth = available / CGFloat(policies.count) * 1.8
                     let otherWidth = (available - selectedWidth) / CGFloat(policies.count - 1)
-                    let pillWidths = policies.map { $0 == state.imageFormatPolicy ? selectedWidth : otherWidth }
 
                     HStack(spacing: spacing) {
                         ForEach(policies, id: \.self) { policy in
@@ -1698,9 +1885,7 @@ public struct QuickPopoverView: View {
                     }
                     .modifier(SelectedPillDragGesture(
                         options: policies,
-                        selected: state.imageFormatPolicy,
-                        spacing: spacing,
-                        optionWidths: pillWidths
+                        selected: state.imageFormatPolicy
                     ) { policy in
                         state.imageFormatPolicy = policy
                     })
@@ -1760,8 +1945,7 @@ public struct QuickPopoverView: View {
                 }
                 .modifier(SelectedPillDragGesture(
                     options: QualityPreset.allCases,
-                    selected: state.videoQualityPreset,
-                    spacing: 4
+                    selected: state.videoQualityPreset
                 ) { preset in
                     state.videoQualityPreset = preset
                 })
@@ -1807,8 +1991,7 @@ public struct QuickPopoverView: View {
                 }
                 .modifier(SelectedPillDragGesture(
                     options: scaleOptions,
-                    selected: scaleOptions.first { abs(state.videoResolutionScale - $0) < 0.01 },
-                    spacing: 4
+                    selected: scaleOptions.first { abs(state.videoResolutionScale - $0) < 0.01 }
                 ) { scale in
                     state.videoResolutionScale = scale
                 })
@@ -1857,9 +2040,7 @@ public struct QuickPopoverView: View {
                     }
                     .modifier(SelectedPillDragGesture(
                         options: options,
-                        selected: state.videoFramerate,
-                        spacing: spacing,
-                        optionWidths: options.map { $0 == state.videoFramerate ? selectedWidth : otherWidth }
+                        selected: state.videoFramerate
                     ) { option in
                         state.videoFramerate = option
                     })
@@ -1901,9 +2082,7 @@ public struct QuickPopoverView: View {
                     }
                     .modifier(SelectedPillDragGesture(
                         options: options,
-                        selected: state.videoCodec,
-                        spacing: spacing,
-                        optionWidths: options.map { $0 == state.videoCodec ? selectedWidth : otherWidth }
+                        selected: state.videoCodec
                     ) { codec in
                         state.videoCodec = codec
                     })
@@ -1940,8 +2119,7 @@ public struct QuickPopoverView: View {
                             }
                             .modifier(SelectedPillDragGesture(
                                 options: GIFFramerateOption.allCases,
-                                selected: state.gifFramerate,
-                                spacing: 4
+                                selected: state.gifFramerate
                             ) { option in
                                 state.gifFramerate = option
                             })
@@ -2005,8 +2183,7 @@ public struct QuickPopoverView: View {
                 }
                 .modifier(SelectedPillDragGesture(
                     options: AudioBitratePreference.allCases,
-                    selected: state.audioBitrate,
-                    spacing: 4
+                    selected: state.audioBitrate
                 ) { rate in
                     state.audioBitrate = rate
                 })
@@ -2050,8 +2227,7 @@ public struct QuickPopoverView: View {
                 }
                 .modifier(SelectedPillDragGesture(
                     options: PDFDPIOption.allCases,
-                    selected: state.pdfDPI,
-                    spacing: 5
+                    selected: state.pdfDPI
                 ) { dpi in
                     state.pdfDPI = dpi
                 })
@@ -2102,8 +2278,7 @@ public struct QuickPopoverView: View {
                 }
                 .modifier(SelectedPillDragGesture(
                     options: qualities,
-                    selected: qualities.first { abs(state.pdfImageQuality - $0) < 0.01 },
-                    spacing: 5
+                    selected: qualities.first { abs(state.pdfImageQuality - $0) < 0.01 }
                 ) { quality in
                     state.pdfImageQuality = quality
                 })
@@ -2154,15 +2329,18 @@ public struct QuickPopoverView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 content()
+                    .font(.system(size: 11, design: .rounded))
             }
             .padding(14)
+            .contentShape(Rectangle())
+            .darkControlSurface(RoundedRectangle(cornerRadius: 10), behindContent: true)
             .background(
                 RoundedRectangle(cornerRadius: 10)
-                    .fill(Color.white.opacity(0.035))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10)
-                            .strokeBorder(Color.white.opacity(0.07), lineWidth: 0.5)
-                    )
+                    .surfaceFill(Color.surfaceWhite(0.035, for: colorScheme))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.surfaceWhite(0.07, for: colorScheme), lineWidth: 0.5)
             )
         }
     }
@@ -2177,7 +2355,7 @@ public struct QuickPopoverView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
                         Text(title)
-                            .font(.system(size: 12, design: .rounded))
+                            .font(.system(size: 11, design: .rounded))
                             .foregroundColor(.primary)
                         if let badge {
                             Text(badge)
@@ -2185,12 +2363,13 @@ public struct QuickPopoverView: View {
                                 .foregroundColor(.secondary)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
-                                .background(Capsule().fill(Color.white.opacity(0.10)))
+                                .background(Capsule().surfaceFill(Color.surfaceWhite(0.10, for: colorScheme)))
                         }
                     }
                     if let detail {
                         Text(detail)
-                            .font(.system(size: 11, design: .rounded))
+                            .font(.system(size: 10.5, design: .rounded))
+                            .fixedSize(horizontal: false, vertical: true)
                             .foregroundColor(.secondary)
                     }
                 }
@@ -2228,29 +2407,10 @@ public struct QuickPopoverView: View {
 
     private var generalSettingsCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Output: where files go and what they are called
-            settingsGroupCard("Output", icon: "folder", summary: saveDestinationSummary) {
-                settingsToggleRow("Create subfolder for compressed files", isOn: $state.exportToSubfolder)
-
-                if state.exportToSubfolder {
-                    HStack(spacing: 6) {
-                        Text("Subfolder name")
-                            .font(.system(size: 10.5, design: .rounded))
-                            .foregroundColor(.secondary)
-                        Spacer()
-                        TextField("Squeezed", text: $state.subfolderName)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 110)
-                            .font(.system(size: 10.5, design: .rounded))
-                    }
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-
-                settingsDivider()
-
+            settingsGroupCard("Saving", icon: "folder", summary: saveDestinationSummary) {
                 HStack(spacing: 8) {
-                    Text("Save to folder")
-                        .font(.system(size: 12, design: .rounded))
+                    Text("Save to")
+                        .font(.system(size: 11, design: .rounded))
                     Spacer(minLength: 8)
                     Text(state.customOutputFolder ?? String(localized: "Next to original"))
                         .font(.system(size: 10.5, design: .rounded))
@@ -2270,8 +2430,8 @@ public struct QuickPopoverView: View {
                 settingsDivider()
 
                 HStack {
-                    Text("Output file suffix")
-                        .font(.system(size: 12, design: .rounded))
+                    Text("File suffix")
+                        .font(.system(size: 11, design: .rounded))
                     Spacer()
                     TextField("_min", text: $state.outputSuffix)
                         .textFieldStyle(.roundedBorder)
@@ -2280,25 +2440,38 @@ public struct QuickPopoverView: View {
 
                 settingsDivider()
 
-                VStack(alignment: .leading, spacing: 4) {
-                    settingsToggleRow("Strip EXIF / metadata", isOn: $state.stripMetadata, detail: "Removes location and camera info")
-                    Text("Applies to images. Location data is always removed.")
-                        .font(.system(size: 10.5, design: .rounded))
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+                settingsToggleRow("Subfolder", isOn: $state.exportToSubfolder)
 
-            // Input methods other than the menu bar itself
-            settingsGroupCard("Input methods", icon: "square.and.arrow.down") {
+                if state.exportToSubfolder {
+                    settingsDivider()
+                    HStack(spacing: 6) {
+                        Text("Subfolder name")
+                            .font(.system(size: 10.5, design: .rounded))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        TextField("Squeezed", text: $state.subfolderName)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 110)
+                            .font(.system(size: 10.5, design: .rounded))
+                    }
+                    .transition(.opacity)
+                }
+
+                settingsDivider()
+                settingsToggleRow("Remove metadata", isOn: $state.stripMetadata, detail: "Applies to images. Location data is always removed.")
+            }
+            settingsGroupCard("Add files", icon: "square.and.arrow.down") {
                 settingsToggleRow("DropBall", isOn: $state.floatingBallEnabled, detail: "Floating drop target that snaps to a screen edge")
                 settingsDivider()
-                settingsToggleRow("Finder right-click quick action", isOn: $state.finderServiceEnabled, badge: "BETA")
+                settingsToggleRow("Shake to summon", isOn: $state.shakeToSummonEnabled, detail: "Shake a file while dragging to bring the ball to your cursor")
+                settingsDivider()
+                settingsToggleRow("Finder action", isOn: $state.finderServiceEnabled, badge: "BETA")
                 settingsDivider()
                 VStack(alignment: .leading, spacing: 8) {
-                    settingsToggleRow("Auto-squeeze watch folder", isOn: $state.isWatchFolderEnabled, detail: "Compresses new files added to this folder")
+                    settingsToggleRow("Watch folder", isOn: $state.isWatchFolderEnabled, detail: "Compresses new files added to this folder")
 
                     if state.isWatchFolderEnabled {
+                        settingsDivider()
                         HStack(spacing: 8) {
                             Text(state.watchFolderPath ?? String(localized: "No folder selected"))
                                 .font(.system(size: 10.5, design: .rounded))
@@ -2311,7 +2484,7 @@ public struct QuickPopoverView: View {
                             }
                             .controlSize(.small)
                         }
-                        .transition(.opacity.combined(with: .move(edge: .top)))
+                        .transition(.opacity)
                     }
                 }
                 .onChange(of: state.isWatchFolderEnabled) { _, enabled in
@@ -2323,268 +2496,11 @@ public struct QuickPopoverView: View {
                 }
             }
 
-            // Feedback: completion chime, haptics and soundpack
-            settingsGroupCard("Completion feedback", icon: "speaker.wave.3.fill", summary: state.soundEnabled ? state.soundTheme.displayName : String(localized: "Off")) {
-                settingsToggleRow("Sound chime on completion", isOn: $state.soundEnabled)
-                settingsToggleRow("Haptic feedback on completion", isOn: $state.hapticEnabled)
-
-                VStack(alignment: .leading, spacing: 10) {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                    ForEach(SoundEffectTheme.allCases, id: \.self) { sound in
-                        Button {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.75)) {
-                                state.soundTheme = sound
-                            }
-                            // Play preview of sound
-                            NSSound(named: sound.systemSoundName)?.play()
-                        } label: {
-                            LiquidSelectionReader(isSelected: state.soundTheme == sound, id: AnyHashable(sound)) { progress, flowsToLeading in
-                                LiquidRevealLabel(
-                                    progress: progress,
-                                    flowsToLeading: flowsToLeading,
-                                    baseColor: .primary.opacity(0.85),
-                                    revealColor: .white
-                                ) { color in
-                                    HStack(spacing: 4) {
-                                        Image(systemName: sound.icon)
-                                            .font(.system(size: 10.5, design: .rounded))
-                                        Text(sound.shortName)
-                                            .font(.system(size: 10.5, weight: state.soundTheme == sound ? .semibold : .regular, design: .rounded))
-                                    }
-                                    .foregroundColor(color)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 4.5)
-                                    .frame(maxWidth: .infinity)
-                                }
-                                .background(
-                                    ZStack {
-                                        Capsule().fill(Color.white.opacity(0.05))
-                                        LiquidFillLayer(progress: progress, flowsToLeading: flowsToLeading, accentColor: Color.white.opacity(0.3), isSelected: state.soundTheme == sound)
-                                    }
-                                    .clipShape(Capsule())
-                                )
-                            }
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .environment(\.pillLiquidDirection, soundThemeLiquidDirection)
-                .onChange(of: state.soundTheme) { oldSound, newSound in
-                    guard let oldIndex = SoundEffectTheme.allCases.firstIndex(of: oldSound),
-                          let newIndex = SoundEffectTheme.allCases.firstIndex(of: newSound),
-                          oldIndex != newIndex else { return }
-                    let oldColumn = oldIndex % 3
-                    let newColumn = newIndex % 3
-                    let movesRight = oldIndex / 3 == newIndex / 3
-                        ? newColumn > oldColumn
-                        : newIndex > oldIndex
-                    soundThemeLiquidDirection = movesRight ? .leadingToTrailing : .trailingToLeading
-                }
-                
-                Text("Plays dynamic audio feedback upon completing batch or single file squeezes.")
-                    .font(.system(size: 10.5, design: .rounded))
-                    .foregroundColor(.secondary)
-                }
-                .opacity(state.soundEnabled ? 1 : 0.4)
-                .disabled(!state.soundEnabled)
-            }
-
-            // General: app-level behaviour
-            settingsGroupCard("General", icon: "gearshape") {
-                settingsToggleRow("Launch at system startup", isOn: $state.launchAtLogin, action: {
-                    state.setLaunchAtLogin(enabled: !state.launchAtLogin)
-                })
-                settingsDivider()
-                Button {
-                    WelcomeWindowController.shared.show()
-                } label: {
-                    HStack(alignment: .center) {
-                        Text("Welcome & file access")
-                            .font(.system(size: 12, design: .rounded))
-                            .foregroundColor(.primary)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, design: .rounded))
-                            .foregroundColor(.secondary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                settingsDivider()
-                Button("Reset all compression stats", role: .destructive) {
-                    showResetStatsConfirmation = true
-                }
-                .font(.system(size: 11, weight: .medium, design: .rounded))
-                .foregroundColor(.red.opacity(0.85))
-                .buttonStyle(.plain)
-            }
-            .confirmationDialog("Reset all compression stats?", isPresented: $showResetStatsConfirmation, titleVisibility: .visible) {
-                Button("Reset stats", role: .destructive) { state.resetAllStats() }
-                Button("Cancel", role: .cancel) {}
-            }
-            
-            // Appearance group (scaling, glass, accent colour); collapsed by default
-            VStack(alignment: .leading, spacing: 10) {
-                Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                        isAppearanceExpanded.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        Label("Appearance", systemImage: "paintbrush")
-                            .font(.system(size: 11, weight: .semibold, design: .rounded))
-                            .foregroundColor(.secondary)
-                        Spacer()
-                        Text("Scale, glass, accent color")
-                            .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                            .foregroundColor(.secondary)
-                        Image(systemName: isAppearanceExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                            .foregroundColor(.secondary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                if isAppearanceExpanded {
-                VStack(alignment: .leading, spacing: 12) {
-                // UI Scaling / Display Density Card
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Label("Interface scaling", systemImage: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        Spacer()
-                        Text("\(state.uiScale.displayName) (\(state.uiScale.percentageLabel))")
-                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                            .foregroundColor(state.accentColor)
-                    }
-                
-                    // Liquid Pill Glider with Matched Geometry and Collective Focus Bounce
-                    HStack(spacing: 5) {
-                        ForEach(UIScaleOption.allCases, id: \.self) { option in
-                            let isHovered = hoveredUIScaleOption == option
-                            let isOtherHovered = hoveredUIScaleOption != nil && !isHovered
-                        
-                            UniversalPillGliderItem(
-                                item: option,
-                                title: "\(option.displayName) (\(option.percentageLabel))",
-                                icon: state.uiScale == option ? "checkmark" : (option == .small ? "arrow.down.right.and.arrow.up.left" : (option == .large ? "arrow.up.left.and.arrow.down.right" : "rectangle.center.inset.filled")),
-                                isSelected: state.uiScale == option,
-                                accentColor: state.accentColor,
-                                contrastTextColor: state.contrastTextColor
-                            ) {
-                                withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
-                                    state.uiScale = option
-                                }
-                            }
-                            .scaleEffect(isHovered ? 1.015 : 1.0)
-                            .opacity(isOtherHovered ? 0.88 : 1.0)
-                            .animation(.interactiveSpring(response: 0.22, dampingFraction: 0.86), value: hoveredUIScaleOption)
-                            .onHover { hovering in
-                                withAnimation(.interactiveSpring(response: 0.22, dampingFraction: 0.86)) {
-                                    if hovering {
-                                        hoveredUIScaleOption = option
-                                    } else if hoveredUIScaleOption == option {
-                                        hoveredUIScaleOption = nil
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .modifier(SelectedPillDragGesture(
-                        options: UIScaleOption.allCases,
-                        selected: state.uiScale,
-                        spacing: 5
-                    ) { option in
-                        state.uiScale = option
-                    })
-
-                }
-                Divider().opacity(0.15)
-
-                // App transparency and Liquid Glass controls
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Label("Window glass", systemImage: "sparkles")
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        Spacer(minLength: 4)
-                        Button("Reset") {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                                state.appTransparency = 0
-                                state.appGlassFrost = 0.12
-                                state.appGlassDepth = 0.65
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11, design: .rounded))
-                        .foregroundColor(.secondary)
-                    }
-
-                    do {
-                        VStack(alignment: .leading, spacing: 9) {
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack {
-                                    Text("Transparency")
-                                    Spacer()
-                                    Text("\(Int((state.appTransparency * 100).rounded()))%")
-                                        .foregroundColor(state.accentColor)
-                                }
-                                .font(.system(size: 10.5, weight: .medium, design: .rounded))
-
-                                LiquidGlassSlider(
-                                    value: $state.appTransparency,
-                                    range: 0...1,
-                                    accentColor: state.accentColor
-                                )
-                                .accessibilityLabel("App transparency")
-
-                            }
-
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack {
-                                    Text("Blur")
-                                    Spacer()
-                                    Text("\(Int((state.appGlassFrost * 100).rounded()))%")
-                                        .foregroundColor(state.accentColor)
-                                }
-                                .font(.system(size: 10.5, weight: .medium, design: .rounded))
-
-                                LiquidGlassSlider(
-                                    value: $state.appGlassFrost,
-                                    range: 0...1,
-                                    accentColor: state.accentColor
-                                )
-                                .accessibilityLabel("Window blur")
-
-                            }
-
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack {
-                                    Text("Shading")
-                                    Spacer()
-                                    Text("\(Int((state.appGlassDepth * 100).rounded()))%")
-                                        .foregroundColor(state.accentColor)
-                                }
-                                .font(.system(size: 10.5, weight: .medium, design: .rounded))
-
-                                LiquidGlassSlider(
-                                    value: $state.appGlassDepth,
-                                    range: 0...1,
-                                    accentColor: state.accentColor
-                                )
-                                .accessibilityLabel("Window shading")
-
-                            }
-                        }
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                    }
-                }
-                Divider().opacity(0.15)
-
-                // Apple Minimalist Theme Accent Color Card
+            settingsGroupCard("Appearance", icon: "paintbrush", summary: String(localized: "Scale, glass, accent color")) {
                 VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
                     Text("Accent color")
-                        .font(.system(size: 12, design: .rounded))
+                    Spacer(minLength: 8)
                     // Native macOS Style Swatch Circles
                     HStack(spacing: 8) {
                         ForEach(AccentColorTheme.allCases, id: \.self) { theme in
@@ -2606,7 +2522,7 @@ public struct QuickPopoverView: View {
                                             )
                                             .clipShape(Circle())
                                             .frame(width: 22, height: 22)
-                                        
+
                                             // Center preview orb of current custom color
                                             Circle()
                                                 .fill(state.accentColor)
@@ -2618,7 +2534,7 @@ public struct QuickPopoverView: View {
                                             .fill(themeColor(for: theme))
                                             .frame(width: 22, height: 22)
                                     }
-                                
+
                                     // Selected Ring
                                     if state.accentTheme == theme {
                                         Circle()
@@ -2634,22 +2550,23 @@ public struct QuickPopoverView: View {
                         }
                     }
                     .padding(.vertical, 2)
-                
+                    }
+
                     // Custom HEX Color Tab (Expands when Custom Color Wheel is active)
                     if state.accentTheme == .custom {
                         VStack(alignment: .leading, spacing: 6) {
                             Divider().opacity(0.15)
-                        
+
                             HStack(spacing: 8) {
                                 Text("HEX code")
                                     .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                                     .foregroundColor(.secondary)
-                            
+
                                 HStack(spacing: 3) {
                                     Text("#")
                                         .font(.system(size: 10.5, weight: .bold, design: .rounded))
                                         .foregroundColor(.secondary)
-                                
+
                                     TextField("007AFF", text: Binding(
                                         get: { state.customAccentHex },
                                         set: { newHex in
@@ -2665,13 +2582,13 @@ public struct QuickPopoverView: View {
                                 .padding(.vertical, 4)
                                 .background(
                                     RoundedRectangle(cornerRadius: 6)
-                                        .fill(Color.white.opacity(0.06))
+                                        .surfaceFill(Color.surfaceWhite(0.06, for: colorScheme))
                                         .overlay(
                                             RoundedRectangle(cornerRadius: 6)
                                                 .stroke(state.accentColor.opacity(0.4), lineWidth: 0.75)
                                         )
                                 )
-                            
+
                                 // Anchored Color Wheel Button (Opens Color Wheel right under button)
                                 Button {
                                     CustomColorPanelManager.shared.toggle(initialColor: state.accentColor)
@@ -2685,7 +2602,7 @@ public struct QuickPopoverView: View {
                                                     .strokeBorder(Color.white.opacity(0.40), lineWidth: 0.75)
                                             )
                                             .shadow(color: Color.black.opacity(0.2), radius: 2)
-                                    
+
                                         Image(systemName: "paintpalette")
                                             .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                                             .foregroundColor(.secondary)
@@ -2694,16 +2611,16 @@ public struct QuickPopoverView: View {
                                     .padding(.vertical, 3)
                                     .background(
                                         RoundedRectangle(cornerRadius: 6)
-                                            .fill(Color.white.opacity(0.06))
+                                            .surfaceFill(Color.surfaceWhite(0.06, for: colorScheme))
                                             .overlay(
                                                 RoundedRectangle(cornerRadius: 6)
-                                                    .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+                                                    .stroke(Color.surfaceWhite(0.12, for: colorScheme), lineWidth: 0.5)
                                             )
                                     )
                                 }
                                 .buttonStyle(.plain)
                                 .help("Open Anchored Color Wheel")
-                            
+
                                 // Screen Eyedropper Loupe Button
                                 if #available(macOS 10.15, *) {
                                     Button {
@@ -2728,16 +2645,16 @@ public struct QuickPopoverView: View {
                                             .frame(width: 22, height: 22)
                                             .background(
                                                 Circle()
-                                                    .fill(Color.white.opacity(0.06))
-                                                    .overlay(Circle().stroke(Color.white.opacity(0.12), lineWidth: 0.5))
+                                                    .surfaceFill(Color.surfaceWhite(0.06, for: colorScheme))
+                                                    .overlay(Circle().stroke(Color.surfaceWhite(0.12, for: colorScheme), lineWidth: 0.5))
                                             )
                                     }
                                     .buttonStyle(.plain)
                                     .help("Pick color from screen")
                                 }
-                            
+
                                 Spacer()
-                            
+
                                 // Quick Popular Hex Swatches
                                 HStack(spacing: 4) {
                                     ForEach(["FF2D55", "5856D6", "00C7BE", "30D158", "FF9500"], id: \.self) { quickHex in
@@ -2756,29 +2673,175 @@ public struct QuickPopoverView: View {
                             }
                             .padding(.top, 2)
                         }
-                        .transition(.opacity.combined(with: .move(edge: .top)))
+                        .transition(.opacity)
                     }
-                
+
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                settingsDivider()
+                HStack(spacing: 8) {
+                    Text("Interface size")
+                    Spacer(minLength: 8)
+                    // Liquid Pill Glider with Matched Geometry and Collective Focus Bounce
+                    HStack(spacing: 5) {
+                        ForEach(UIScaleOption.allCases, id: \.self) { option in
+                            let isHovered = hoveredUIScaleOption == option
+                            let isOtherHovered = hoveredUIScaleOption != nil && !isHovered
+
+                            UniversalPillGliderItem(
+                                item: option,
+                                title: option.displayName,
+                                icon: state.uiScale == option ? "checkmark" : (option == .small ? "arrow.down.right.and.arrow.up.left" : (option == .large ? "arrow.up.left.and.arrow.down.right" : "rectangle.center.inset.filled")),
+                                isSelected: state.uiScale == option,
+                                accentColor: state.accentColor,
+                                contrastTextColor: state.contrastTextColor
+                            ) {
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                                    state.uiScale = option
+                                }
+                            }
+                            .help("\(option.displayName) (\(option.percentageLabel))")
+                            .scaleEffect(isHovered ? 1.015 : 1.0)
+                            .opacity(isOtherHovered ? 0.88 : 1.0)
+                            .animation(.interactiveSpring(response: 0.22, dampingFraction: 0.86), value: hoveredUIScaleOption)
+                            .onHover { hovering in
+                                withAnimation(.interactiveSpring(response: 0.22, dampingFraction: 0.86)) {
+                                    if hovering {
+                                        hoveredUIScaleOption = option
+                                    } else if hoveredUIScaleOption == option {
+                                        hoveredUIScaleOption = nil
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .modifier(SelectedPillDragGesture(
+                        options: UIScaleOption.allCases,
+                        selected: state.uiScale
+                    ) { option in
+                        state.uiScale = option
+                    })
+
                 }
-                .padding(14)
-                .background(
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(Color.white.opacity(0.035))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10)
-                                .strokeBorder(Color.white.opacity(0.07), lineWidth: 0.5)
-                        )
-                )
-            
+                settingsDivider()
+                HStack(spacing: 8) {
+                    Text("Transparency")
+                    Spacer(minLength: 8)
+                    LiquidGlassSlider(value: $state.appTransparency, range: 0...1, accentColor: state.accentColor)
+                        .frame(width: 160)
+                        .accessibilityLabel("App transparency")
+                    Text("\(Int((state.appTransparency * 100).rounded()))%")
+                        .foregroundColor(state.accentColor)
+                        .frame(width: 34, alignment: .trailing)
+                    Button("Reset") {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                            state.appTransparency = 0
+                            state.appGlassFrost = 0.12
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(.secondary)
+                }
+                settingsDivider()
+                HStack(spacing: 8) {
+                    Text("Blur")
+                    Spacer(minLength: 8)
+                    LiquidGlassSlider(value: $state.appGlassFrost, range: 0...1, accentColor: state.accentColor)
+                        .frame(width: 160)
+                        .accessibilityLabel("Window blur")
+                    Text("\(Int((state.appGlassFrost * 100).rounded()))%")
+                        .foregroundColor(state.accentColor)
+                        .frame(width: 34, alignment: .trailing)
                 }
             }
-            .padding(.horizontal, 4)
+            settingsGroupCard("Sound", icon: "speaker.wave.3.fill", summary: state.soundEnabled ? state.soundTheme.displayName : String(localized: "Off")) {
+                settingsToggleRow("Completion sound", isOn: $state.soundEnabled)
+
+                if state.soundEnabled {
+                    VStack(alignment: .leading, spacing: 8) {
+                        settingsDivider()
+                        HStack(spacing: 8) {
+                            Text("Sound")
+                            Spacer(minLength: 8)
+                            Picker("Sound", selection: Binding(
+                                get: { state.soundTheme },
+                                set: { sound in
+                                    state.soundTheme = sound
+                                    NSSound(named: sound.systemSoundName)?.play()
+                                }
+                            )) {
+                                ForEach(SoundEffectTheme.allCases, id: \.self) { sound in
+                                    Text(sound.displayName).tag(sound)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .labelsHidden()
+                            .fixedSize()
+                            .accessibilityLabel("Sound")
+                            Button {
+                                NSSound(named: state.soundTheme.systemSoundName)?.play()
+                            } label: {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Preview sound")
+                            .accessibilityLabel("Preview sound")
+                        }
+                        .font(.system(size: 11, design: .rounded))
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .animation(.easeInOut(duration: 0.18), value: state.soundEnabled)
+
+            settingsGroupCard("System", icon: "gearshape") {
+                settingsToggleRow("Check for updates automatically", isOn: $updates.automatic)
+                Text("Checks GitHub for new versions. Your files are never uploaded.")
+                    .font(.system(size: 10, design: .rounded))
+                    .foregroundColor(.secondary)
+                Button("Check for Updates") { Task { await updates.check(manual: true) } }
+                    .disabled(updates.checking)
+                if updates.checking { Text("Checking for updates…") }
+                if let feedback = updates.feedback { Text(feedback).font(.caption) }
+                Button("Report a Bug") { NSWorkspace.shared.open(UpdateChecker.bugReportURL()) }
+                settingsDivider()
+
+                settingsToggleRow("Launch at login", isOn: $state.launchAtLogin, action: {
+                    state.setLaunchAtLogin(enabled: !state.launchAtLogin)
+                })
+                settingsDivider()
+                Button {
+                    WelcomeWindowController.shared.show()
+                } label: {
+                    HStack(alignment: .center) {
+                        Text("Welcome & file access")
+                            .font(.system(size: 11, design: .rounded))
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, design: .rounded))
+                            .foregroundColor(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                settingsDivider()
+                Button("Reset statistics…", role: .destructive) {
+                    showResetStatsConfirmation = true
+                }
+                .font(.system(size: 11, design: .rounded))
+                .foregroundColor(.red.opacity(0.85))
+                .buttonStyle(.plain)
+            }
+            .confirmationDialog("Reset all compression stats?", isPresented: $showResetStatsConfirmation, titleVisibility: .visible) {
+                Button("Reset stats", role: .destructive) { state.resetAllStats() }
+                Button("Cancel", role: .cancel) {}
+            }
 
         }
     }
-    
+
     private func selectWatchFolder() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -2796,7 +2859,7 @@ public struct QuickPopoverView: View {
     // MARK: - Footer
     private var footerView: some View {
         HStack {
-            Text("SqueezeBar v1.2.1 • SirJameTV")
+            Text("SqueezeBar v1.2.6")
                 .font(.system(size: 10.5, design: .rounded))
                 .foregroundColor(.secondary)
             
@@ -2881,16 +2944,19 @@ private extension View {
 
 // MARK: - File Thumbnail View
 public struct FileThumbnailView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let url: URL
     let mediaType: MediaType
     var size: CGFloat = 28
+    var usesDarkControlSurface = false
     
     @State private var thumbnail: NSImage?
     
-    public init(url: URL, mediaType: MediaType, size: CGFloat = 28) {
+    public init(url: URL, mediaType: MediaType, size: CGFloat = 28, usesDarkControlSurface: Bool = false) {
         self.url = url
         self.mediaType = mediaType
         self.size = size
+        self.usesDarkControlSurface = usesDarkControlSurface
     }
     
     public var body: some View {
@@ -2903,7 +2969,7 @@ public struct FileThumbnailView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                     .overlay(
                         RoundedRectangle(cornerRadius: 6)
-                            .strokeBorder(Color.white.opacity(0.15), lineWidth: 0.5)
+                            .strokeBorder(Color.white.opacity(colorScheme == .dark && usesDarkControlSurface ? 0 : 0.15), lineWidth: 0.5)
                     )
             } else {
                 // Frosted Glass Media Placeholder
@@ -2916,13 +2982,13 @@ public struct FileThumbnailView: View {
                         )
                     )
                     .frame(width: size, height: size)
+                    .darkControlSurface(RoundedRectangle(cornerRadius: 6), enabled: usesDarkControlSurface, borderless: true)
                     .overlay(
                         RoundedRectangle(cornerRadius: 6)
-                            .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+                            .strokeBorder(Color.white.opacity(colorScheme == .dark && usesDarkControlSurface ? 0 : 0.08), lineWidth: 0.5)
                     )
                     .overlay(
                         Image(systemName: mediaIconName)
-                            .font(.system(size: 16, design: .rounded))
                             .font(.system(size: size * 0.42, weight: .semibold, design: .rounded))
                             .foregroundColor(mediaIconColor)
                     )
@@ -3033,29 +3099,10 @@ private final class ThumbnailCache: @unchecked Sendable {
     }
 }
 
-/// Subtle "grow on hover" used by tabs and buttons instead of a highlight. Skipped when Reduce Motion is on.
-private struct HoverGrowModifier: ViewModifier {
-    let scale: CGFloat
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovering = false
-
-    func body(content: Content) -> some View {
-        content
-            .scaleEffect(isHovering && !reduceMotion ? scale : 1.0)
-            .animation(.spring(response: 0.25, dampingFraction: 0.78), value: isHovering)
-            .onHover { isHovering = $0 }
-    }
-}
-
-private extension View {
-    func hoverGrow(_ scale: CGFloat = 1.04) -> some View {
-        modifier(HoverGrowModifier(scale: scale))
-    }
-}
-
 // MARK: - Liquid Glass Toggle Row
 private struct LiquidGlassToggleRow: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.colorScheme) private var colorScheme
     let title: LocalizedStringKey
     let subtitle: LocalizedStringKey
     let icon: String
@@ -3095,11 +3142,11 @@ private struct LiquidGlassToggleRow: View {
             .padding(.vertical, 6)
             .background(
                 RoundedRectangle(cornerRadius: 7)
-                    .fill(isOn ? state.accentColor.opacity(0.06) : Color.white.opacity(0.02))
+                    .surfaceFill(isOn ? state.accentColor.opacity(0.06) : Color.surfaceWhite(0.02, for: colorScheme))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 7)
-                    .stroke(isOn ? state.accentColor.opacity(0.18) : Color.white.opacity(0.04), lineWidth: 0.5)
+                    .stroke(isOn ? state.accentColor.opacity(0.18) : Color.surfaceWhite(0.04, for: colorScheme), lineWidth: 0.5)
             )
             .contentShape(Rectangle())
         }
@@ -3112,6 +3159,7 @@ private struct LiquidGlassToggleRow: View {
 // MARK: - Liquid Glass Switch
 public struct LiquidGlassSwitch: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.colorScheme) private var colorScheme
     @Binding var isOn: Bool
     
     public init(isOn: Binding<Bool>) {
@@ -3130,7 +3178,7 @@ public struct LiquidGlassSwitch: View {
                         endPoint: .bottomTrailing
                     ) :
                     LinearGradient(
-                        colors: [Color.white.opacity(0.12), Color.white.opacity(0.06)],
+                        colors: [Color.surfaceWhite(0.12, for: colorScheme), Color.surfaceWhite(0.06, for: colorScheme)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
@@ -3141,7 +3189,7 @@ public struct LiquidGlassSwitch: View {
                         .strokeBorder(
                             isOn ?
                             LinearGradient(colors: [Color.white.opacity(0.5), state.accentColor.opacity(0.3)], startPoint: .top, endPoint: .bottom) :
-                            LinearGradient(colors: [Color.white.opacity(0.2), Color.white.opacity(0.05)], startPoint: .top, endPoint: .bottom),
+                            LinearGradient(colors: [Color.surfaceWhite(0.2, for: colorScheme), Color.surfaceWhite(0.05, for: colorScheme)], startPoint: .top, endPoint: .bottom),
                             lineWidth: 0.75
                         )
                 )
@@ -3176,6 +3224,7 @@ public struct LiquidGlassSwitch: View {
 
 // MARK: - Format Tile
 private struct LiveProfileGlowCard<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
     let accentColor: Color
     var isSelected: Bool = false
     @ViewBuilder let content: () -> Content
@@ -3184,8 +3233,22 @@ private struct LiveProfileGlowCard<Content: View>: View {
         content()
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 8).fill(isSelected ? accentColor.opacity(0.12) : Color.white.opacity(0.035)))
+            .background(RoundedRectangle(cornerRadius: 8).surfaceFill(isSelected ? accentColor.opacity(0.12) : Color.surfaceWhite(0.035, for: colorScheme))
+                .darkControlSurface(RoundedRectangle(cornerRadius: 8), enabled: !isSelected))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(isSelected ? accentColor.opacity(0.45) : Color.clear, lineWidth: 0.75))
+    }
+}
+
+// MARK: - AppKit Window Drag Handle (moves the window from clicks no SwiftUI control takes)
+private struct WindowDragHandle: NSViewRepresentable {
+    func makeNSView(context: Context) -> HandleView { HandleView() }
+
+    func updateNSView(_ nsView: HandleView, context: Context) {}
+
+    final class HandleView: NSView {
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
     }
 }
 
@@ -3206,6 +3269,7 @@ private final class NonDraggableNSView: NSView {
 
 // MARK: - Modern Liquid Glass Slider with Subtle White Specular Dynamics
 struct LiquidGlassSlider: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Binding var value: Double
     let range: ClosedRange<Double>
     var step: Double? = nil
@@ -3238,11 +3302,11 @@ struct LiquidGlassSlider: View {
                 
                 // Background Track
                 Capsule()
-                    .fill(Color.white.opacity(0.09))
+                    .fill(Color.surfaceWhite(0.09, for: colorScheme))
                     .frame(height: 6)
                     .overlay(
                         Capsule()
-                            .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+                            .strokeBorder(Color.surfaceWhite(0.08, for: colorScheme), lineWidth: 0.5)
                     )
                 
                 // Active Filled Track with Accent Gradient
@@ -3368,106 +3432,765 @@ struct LiquidGlassSlider: View {
     }
 }
 
-private struct PillRowWidthPreferenceKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
+// MARK: - Liquid selection fill shared by segmented pill rows
 
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
+/// Colours of the liquid selection in one pill row.
+struct LiquidPillStyle {
+    var stroke: Color = .white.opacity(0.18)
+    var glow: Color = .white.opacity(0.11)
+    var volume = true
+    /// Label colour outside the liquid; inside it labels are white.
+    var label: Color = .primary.opacity(0.85)
+
+    static let pill = LiquidPillStyle()
+    static let tab = LiquidPillStyle(stroke: .white.opacity(0.24), glow: .clear, volume: true, label: .secondary)
+}
+
+private let liquidPillRowSpace = "liquidPillRow"
+
+/// Option frames in the row's coordinate space, keyed by option.
+struct LiquidPillFramesKey: PreferenceKey {
+    static var defaultValue: [AnyHashable: CGRect] = [:]
+
+    static func reduce(value: inout [AnyHashable: CGRect], nextValue: () -> [AnyHashable: CGRect]) {
+        value.merge(nextValue()) { $1 }
     }
 }
 
-private enum PillLiquidDirection {
-    case leadingToTrailing
-    case trailingToLeading
+private struct PillLiquidRevealKey: EnvironmentKey {
+    static let defaultValue = false
 }
 
-private struct PillLiquidDirectionKey: EnvironmentKey {
-    static let defaultValue = PillLiquidDirection.leadingToTrailing
-}
-
-private struct PillLiquidDragContext {
-    var isDragging = false
-    var selected: AnyHashable?
-    var trailing: AnyHashable?
-}
-
-private struct PillLiquidDragContextKey: EnvironmentKey {
-    static let defaultValue = PillLiquidDragContext()
+private struct PillLiquidLabelKey: EnvironmentKey {
+    static let defaultValue = Color.primary.opacity(0.85)
 }
 
 private extension EnvironmentValues {
-    var pillLiquidDragContext: PillLiquidDragContext {
-        get { self[PillLiquidDragContextKey.self] }
-        set { self[PillLiquidDragContextKey.self] = newValue }
+    /// True inside the white label copy that is masked to the liquid.
+    var pillLiquidReveal: Bool {
+        get { self[PillLiquidRevealKey.self] }
+        set { self[PillLiquidRevealKey.self] = newValue }
     }
 
-    var pillLiquidDirection: PillLiquidDirection {
-        get { self[PillLiquidDirectionKey.self] }
-        set { self[PillLiquidDirectionKey.self] = newValue }
+    var pillLiquidLabel: Color {
+        get { self[PillLiquidLabelKey.self] }
+        set { self[PillLiquidLabelKey.self] = newValue }
     }
 }
 
-/// The liquid body of a selected pill: everything between the wavy front edge and the far end of the pill.
-private struct LiquidPillFillShape: Shape {
+/// Marks a view as one option of a liquid pill row: reports its frame and takes the row's label colour.
+private struct LiquidPillOptionModifier: ViewModifier {
+    let id: AnyHashable
+    @Environment(\.pillLiquidReveal) private var isRevealCopy
+    @Environment(\.pillLiquidLabel) private var labelColor
+
+    func body(content: Content) -> some View {
+        content
+            .foregroundStyle(isRevealCopy ? Color.white : labelColor)
+            .background {
+                if !isRevealCopy {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: LiquidPillFramesKey.self, value: [id: proxy.frame(in: .named(liquidPillRowSpace))])
+                    }
+                }
+            }
+    }
+}
+
+extension View {
+    func liquidPillOption(_ id: AnyHashable) -> some View {
+        modifier(LiquidPillOptionModifier(id: id))
+    }
+}
+
+/// A blob of liquid lying in a pill row: two round ends joined by sides that pinch into a neck when stretched.
+struct LiquidPillShape: Shape {
+    var minX: CGFloat
+    var maxX: CGFloat
+    var midY: CGFloat
+    var height: CGFloat
+    /// 0 = straight sides, 1 = deepest neck.
+    var pinch: CGFloat = 0
+    /// Vertical squash (< 0) or stretch (> 0) as a fraction of the height.
+    var squash: CGFloat = 0
+    var leadsRight = true
+
+    static let hidden = LiquidPillShape(minX: 0, maxX: 0, midY: 0, height: 0)
+
+    init(minX: CGFloat, maxX: CGFloat, midY: CGFloat, height: CGFloat, pinch: CGFloat = 0, squash: CGFloat = 0, leadsRight: Bool = true) {
+        self.minX = minX
+        self.maxX = maxX
+        self.midY = midY
+        self.height = height
+        self.pinch = pinch
+        self.squash = squash
+        self.leadsRight = leadsRight
+    }
+
+    init(_ rect: CGRect) {
+        self.init(minX: rect.minX, maxX: rect.maxX, midY: rect.midY, height: rect.height)
+    }
+
+    var animatableData: AnimatablePair<AnimatablePair<CGFloat, CGFloat>, AnimatablePair<CGFloat, CGFloat>> {
+        get { AnimatablePair(AnimatablePair(minX, maxX), AnimatablePair(midY, height)) }
+        set {
+            minX = newValue.first.first
+            maxX = newValue.first.second
+            midY = newValue.second.first
+            height = newValue.second.second
+        }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let width = maxX - minX
+        guard width > 1, height > 1 else { return Path() }
+        let ease = pinch * pinch * (3 - 2 * pinch)
+        let half = height / 2
+        // The leading end keeps its mass; the tail thins out as it is pulled along.
+        let leadR = min(half * (1 + squash * 0.5), width / 2)
+        let tailR = min(half * (1 + squash) * (1 - 0.18 * ease), width / 2)
+        let rL = leadsRight ? tailR : leadR
+        let rR = leadsRight ? leadR : tailR
+        let cL = minX + rL
+        let cR = maxX - rR
+        // The neck forms a little behind the middle, where the liquid is thinnest.
+        let neckX = (cL + cR) / 2 + (cR - cL) * (leadsRight ? -0.12 : 0.12)
+        let neck = min(rL, rR) * (1 - 0.46 * ease)
+
+        var path = Path()
+        path.move(to: CGPoint(x: cL, y: midY - rL))
+        Self.addSide(&path, from: CGPoint(x: cL, y: midY - rL), neck: CGPoint(x: neckX, y: midY - neck), to: CGPoint(x: cR, y: midY - rR))
+        path.addArc(center: CGPoint(x: cR, y: midY), radius: rR, startAngle: .degrees(-90), endAngle: .degrees(90), clockwise: false)
+        Self.addSide(&path, from: CGPoint(x: cR, y: midY + rR), neck: CGPoint(x: neckX, y: midY + neck), to: CGPoint(x: cL, y: midY + rL))
+        path.addArc(center: CGPoint(x: cL, y: midY), radius: rL, startAngle: .degrees(90), endAngle: .degrees(270), clockwise: false)
+        path.closeSubpath()
+        return path
+    }
+
+    /// Two cubics with flat tangents at the ends and at the neck, so the side meets the round ends smoothly.
+    private static func addSide(_ path: inout Path, from a: CGPoint, neck m: CGPoint, to b: CGPoint) {
+        let k: CGFloat = 0.55
+        path.addCurve(to: m, control1: CGPoint(x: a.x + (m.x - a.x) * k, y: a.y), control2: CGPoint(x: m.x - (m.x - a.x) * k, y: m.y))
+        path.addCurve(to: b, control1: CGPoint(x: m.x + (b.x - m.x) * k, y: m.y), control2: CGPoint(x: b.x - (b.x - m.x) * k, y: b.y))
+    }
+}
+
+private struct InvertedPathShape: Shape {
+    let blobPath: Path
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path(rect.insetBy(dx: -12, dy: -12))
+        path.addPath(blobPath)
+        return path
+    }
+}
+
+/// Spring physics for the liquid: each edge has its own spring, the edge facing the travel direction is
+/// quick and the trailing edge is slower and hangs on briefly, so the blob stretches across the gap and
+/// then contracts into the target with a jelly wobble. Only stepped while something moves.
+final class LiquidPillSim: ObservableObject {
+    private struct Edge {
+        var x: CGFloat = 0
+        var v: CGFloat = 0
+    }
+
+    private struct Spring {
+        let response: CGFloat
+        let damping: CGFloat
+    }
+
+    private static let lead = Spring(response: 0.28, damping: 0.72)
+    private static let trail = Spring(response: 0.45, damping: 0.68)
+    private static let dragLead = Spring(response: 0.11, damping: 0.86)
+    private static let dragTrail = Spring(response: 0.30, damping: 0.74)
+    private static let jelly = Spring(response: 0.24, damping: 0.40)
+
+    private var lo = Edge()
+    private var hi = Edge()
+    private var squash = Edge()
+    private var goalLo: CGFloat = 0
+    private var goalHi: CGFloat = 0
+    private var midY: CGFloat = 0
+    private var height: CGFloat = 0
+    private var restWidth: CGFloat = 0
+    private var movingRight = true
+    private var holdUntil: TimeInterval = 0
+    private var holdX: CGFloat = 0
+    private var dragging = false
+    private var lastTarget: CGRect?
+    private var visible = false
+    private var clock: TimeInterval = 0
+    private var edgesRestingSince: TimeInterval?
+    private(set) var isSettled = true
+    private var completionPending = false
+    private let onArrival: () -> Void
+    var onDetent: () -> Void = {}
+
+    init(onArrival: @escaping () -> Void = {}) {
+        self.onArrival = onArrival
+    }
+
+    func selectionChanged(animated: Bool) {
+        completionPending = true
+        if !animated { completeMove() }
+    }
+
+    func cancelArrival() {
+        completionPending = false
+    }
+
+    private func completeMove() {
+        guard completionPending else { return }
+        completionPending = false
+        onArrival()
+    }
+
+    /// Feeds the current goal: the selected option's frame, or the drag position while dragging.
+    func update(target: CGRect?, drag: (center: CGFloat, option: CGRect)?, at time: TimeInterval) {
+        if let drag {
+            follow(center: drag.center, option: drag.option, at: time)
+            return
+        }
+        let dragEnded = dragging
+        dragging = false
+        guard let target else {
+            visible = false
+            lastTarget = nil
+            return
+        }
+        if !visible || dragEnded || target != lastTarget {
+            move(to: target, at: time, snap: !visible)
+        }
+    }
+
+    func advance(to time: TimeInterval) {
+        guard !isSettled, time > clock else { return }
+        var remaining = CGFloat(min(time - clock, 1.0 / 30))
+        clock = time
+        let holding = time < holdUntil
+        while remaining > 0 {
+            let h = min(1.0 / 240, remaining)
+            remaining -= h
+            integrate(h, holding: holding)
+        }
+        // The fast edge lands before the trailing edge and jelly finish resting.
+        let leadingEdgeArrived = movingRight ? hi.x >= goalHi - 2 : lo.x <= goalLo + 2
+        if !dragging && !holding && leadingEdgeArrived { completeMove() }
+        let edgesResting = !dragging && !holding
+            && abs(lo.x - goalLo) < 0.25 && abs(hi.x - goalHi) < 0.25
+            && abs(lo.v) < 4 && abs(hi.v) < 4
+        if edgesResting {
+            if edgesRestingSince == nil { edgesRestingSince = time }
+        } else {
+            edgesRestingSince = nil
+        }
+        let deformationResting = abs(squash.x) < 0.004 && abs(squash.v) < 0.08
+        if edgesResting && (deformationResting || time - (edgesRestingSince ?? time) >= 0.3) {
+            lo = Edge(x: goalLo)
+            hi = Edge(x: goalHi)
+            squash = Edge()
+            restWidth = goalHi - goalLo
+            isSettled = true
+            completeMove()
+        }
+    }
+
+    var shape: LiquidPillShape {
+        guard visible else { return .hidden }
+        // Drawn with soft limits so long trips don't turn into a noodle or fly past the end of the row.
+        let soft = { (amount: CGFloat, limit: CGFloat) in amount > 0 ? limit * tanh(amount / limit) : amount }
+        var minX = lo.x
+        var maxX = hi.x
+        if movingRight {
+            maxX = goalHi + soft(maxX - goalHi, height * 0.2)
+        } else {
+            minX = goalLo - soft(goalLo - minX, height * 0.2)
+        }
+        let rest = max(restWidth, goalHi - goalLo)
+        let length = rest + soft(maxX - minX - rest, height * 3)
+        if movingRight { minX = maxX - length } else { maxX = minX + length }
+        return LiquidPillShape(
+            minX: minX, maxX: maxX, midY: midY, height: height,
+            pinch: min(max((length - rest) / max(height, 1) / 2, 0), 1),
+            squash: squash.x,
+            leadsRight: movingRight
+        )
+    }
+
+    /// How much longer than at rest the blob is, in pill heights.
+    private var stretch: CGFloat {
+        (hi.x - lo.x - max(restWidth, goalHi - goalLo)) / max(height, 1)
+    }
+
+    private func wake(at time: TimeInterval) {
+        if isSettled {
+            clock = time
+            isSettled = false
+        }
+    }
+
+    /// Hidden views resume at the current selection, without replaying an old flight.
+    func snap(to target: CGRect?, at time: TimeInterval) {
+        completionPending = false
+        dragging = false
+        holdUntil = 0
+        edgesRestingSince = nil
+        clock = time
+        if let target {
+            move(to: target, at: time, snap: true)
+        } else {
+            visible = false
+            lastTarget = nil
+            isSettled = true
+        }
+    }
+
+    private func move(to rect: CGRect, at time: TimeInterval, snap: Bool) {
+        lastTarget = rect
+        midY = rect.midY
+        height = rect.height
+        goalLo = rect.minX
+        goalHi = rect.maxX
+        if snap {
+            lo = Edge(x: rect.minX)
+            hi = Edge(x: rect.maxX)
+            squash = Edge()
+            restWidth = rect.width
+            visible = true
+            isSettled = true
+            return
+        }
+        let trip = rect.midX - (lo.x + hi.x) / 2
+        guard abs(trip) > 2 else {
+            let wasMoving = !isSettled
+            move(to: rect, at: time, snap: true)
+            if wasMoving { completeMove() }
+            return
+        }
+        edgesRestingSince = nil
+        wake(at: time)
+        movingRight = trip > 0
+        restWidth = hi.x - lo.x
+        holdX = movingRight ? lo.x : hi.x
+        // The trailing edge lets go a moment later, longer on longer trips.
+        holdUntil = time + min(0.03 + 0.02 * Double(abs(trip) / max(rect.width, 1)), 0.09)
+    }
+
+    private func follow(center: CGFloat, option: CGRect, at time: TimeInterval) {
+        if !visible { move(to: option, at: time, snap: true) }
+        wake(at: time)
+        dragging = true
+        lastTarget = nil
+        holdUntil = 0
+        let newLo = center - option.width / 2
+        if abs(newLo - goalLo) > 1 { movingRight = newLo > goalLo }
+        goalLo = newLo
+        goalHi = newLo + option.width
+        restWidth = option.width
+        midY = option.midY
+        height = option.height
+    }
+
+    private func integrate(_ h: CGFloat, holding: Bool) {
+        // A re-selection can capture a stretched width; it must not become a permanent rest width.
+        restWidth += (goalHi - goalLo - restWidth) * (1 - exp(-12 * h))
+        let lead = dragging ? Self.dragLead : Self.lead
+        let trail = dragging ? Self.dragTrail : Self.trail
+        if movingRight {
+            Self.step(&hi, to: goalHi, lead, h)
+            Self.step(&lo, to: holding ? holdX : goalLo, trail, h)
+        } else {
+            Self.step(&lo, to: goalLo, lead, h)
+            Self.step(&hi, to: holding ? holdX : goalHi, trail, h)
+        }
+        // Volume is roughly kept: a stretched blob gets thinner, a compressed one taller, and it wobbles back.
+        Self.step(&squash, to: min(max(-0.09 * stretch, -0.16), 0.08), Self.jelly, h)
+    }
+
+    private static func step(_ edge: inout Edge, to goal: CGFloat, _ spring: Spring, _ h: CGFloat) {
+        let omega = 2 * .pi / spring.response
+        let acceleration = -omega * omega * (edge.x - goal) - 2 * spring.damping * omega * edge.v
+        edge.v += acceleration * h
+        edge.x += edge.v * h
+    }
+}
+
+struct LiquidPillPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
+            .opacity(configuration.isPressed ? 0.85 : 1)
+            .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.2, dampingFraction: 0.7), value: configuration.isPressed)
+    }
+}
+
+private final class PillRowRenderToken {
+    private var version: UInt64 = 0
+    func next() -> UInt64 {
+        version &+= 1
+        return version
+    }
+}
+
+private struct StaticPillRow<Row: View>: View, Equatable {
+    let version: UInt64
+    let row: Row
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.version == rhs.version
+    }
+
+    var body: some View {
+        row
+    }
+}
+
+/// Retains the current detent until the pointer clears the next midpoint by 4 pt.
+func liquidPillDetentIndex(at x: CGFloat, centers: [CGFloat], current: Int) -> Int {
+    guard centers.indices.contains(current) else { return current }
+    var index = current
+    while index + 1 < centers.count, x >= (centers[index] + centers[index + 1]) / 2 + 4 {
+        index += 1
+    }
+    while index > 0, x <= (centers[index - 1] + centers[index]) / 2 - 4 {
+        index -= 1
+    }
+    return index
+}
+
+private final class PillDetentHaptics {
+    private var lastDetent = -Double.infinity
+
+    func detent() {
+        lastDetent = ProcessInfo.processInfo.systemUptime
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+
+    func arrival() {
+        guard ProcessInfo.processInfo.systemUptime - lastDetent >= 0.08 else { return }
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+}
+
+/// One liquid selection behind a row of `liquidPillOption` views, with drag-to-switch and VoiceOver adjust.
+struct SelectedPillDragGesture<Option: Hashable>: ViewModifier {
+    @EnvironmentObject private var state: AppState
+    let options: [Option]
+    let selected: Option?
+    var style = LiquidPillStyle.pill
+    let onSelect: (Option) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var frames: [AnyHashable: CGRect] = [:]
+    @State private var dragX: CGFloat?
+    @State private var dragRejected = false
+    @State private var dragOption: Option?
+    @StateObject private var sim: LiquidPillSim
+
+    init(options: [Option], selected: Option?, style: LiquidPillStyle = .pill, onSelect: @escaping (Option) -> Void) {
+        self.options = options
+        self.selected = selected
+        self.style = style
+        self.onSelect = onSelect
+        _sim = StateObject(wrappedValue: {
+            let haptics = PillDetentHaptics()
+            let sim = LiquidPillSim(onArrival: { haptics.arrival() })
+            sim.onDetent = { haptics.detent() }
+            return sim
+        }())
+    }
+    @State private var isRunning = false
+    @State private var windowVisible = false
+    @State private var renderToken = PillRowRenderToken()
+
+    private var targetFrame: CGRect? {
+        selected.flatMap { frames[AnyHashable($0)] }
+    }
+
+    private func nearestOption(to x: CGFloat) -> Option? {
+        options.filter { frames[AnyHashable($0)] != nil }
+            .min { abs(frames[AnyHashable($0)]!.midX - x) < abs(frames[AnyHashable($1)]!.midX - x) }
+    }
+
+    func body(content: Content) -> some View {
+        let rowVersion = renderToken.next()
+        let row = content
+            .animation(reduceMotion ? .easeInOut(duration: 0.15) : .spring(response: 0.35, dampingFraction: 0.7), value: selected)
+            .environment(\.pillLiquidLabel, style.label)
+        let staticBaseRow = StaticPillRow(version: rowVersion, row: row)
+        let staticRevealRow = StaticPillRow(
+            version: rowVersion,
+            row: row.environment(\.pillLiquidReveal, true).padding(2).drawingGroup().padding(-2)
+        )
+
+        Group {
+            if reduceMotion {
+                let rect = dragX.flatMap(nearestOption(to:)).flatMap { frames[AnyHashable($0)] } ?? targetFrame
+                liquidLayers(baseRow: staticBaseRow, revealRow: staticRevealRow, blob: rect.map(LiquidPillShape.init) ?? .hidden)
+                    .animation(.easeInOut(duration: 0.18), value: rect)
+            } else {
+                TimelineView(.animation(paused: !windowVisible || !isRunning)) { context in
+                    let blob = tick(context.date)
+                    liquidLayers(baseRow: staticBaseRow, revealRow: staticRevealRow, blob: blob)
+                        .onChange(of: sim.isSettled, initial: true) { _, _ in
+                            isRunning = windowVisible && !sim.isSettled
+                        }
+                }
+            }
+        }
+        .background(WindowVisibilityReader(isVisible: $windowVisible))
+        .onChange(of: windowVisible) { _, _ in
+            sim.snap(to: targetFrame, at: Date().timeIntervalSinceReferenceDate)
+            isRunning = false
+        }
+        .onChange(of: selected) { _, _ in
+            guard windowVisible, targetFrame != nil else { return }
+            sim.selectionChanged(animated: !reduceMotion)
+        }
+        .onPreferenceChange(LiquidPillFramesKey.self) { newFrames in
+            if frames != newFrames {
+                frames = newFrames
+            }
+        }
+        .contentShape(Rectangle())
+        .simultaneousGesture(dragGesture, including: isEnabled ? .all : .subviews)
+        .accessibilityElement(children: .contain)
+        .accessibilityAdjustableAction { direction in
+            guard isEnabled, let selected, let index = options.firstIndex(of: selected) else { return }
+            switch direction {
+            case .increment where index + 1 < options.count: onSelect(options[index + 1])
+            case .decrement where index > 0: onSelect(options[index - 1])
+            default: break
+            }
+        }
+        .coordinateSpace(.named(liquidPillRowSpace))
+    }
+
+    /// Labels outside the liquid in the row colour, the liquid fill, and white labels clipped to the liquid.
+    private func liquidLayers<BaseRow: View & Equatable, RevealRow: View & Equatable>(baseRow: BaseRow, revealRow: RevealRow, blob: LiquidPillShape) -> some View {
+        let blobPath = blob.path(in: .zero)
+        let hasGlow = style.glow != .clear
+
+        return baseRow
+            .equatable()
+            .mask(InvertedPathShape(blobPath: blobPath).fill(style: FillStyle(eoFill: true)))
+            .background {
+                ZStack {
+                    blobPath.fill(LinearGradient(colors: [state.accentColor.opacity(0.95), state.accentColor.opacity(0.85)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    if style.volume {
+                        // Lighter on top, slightly deeper underneath.
+                        blobPath.fill(LinearGradient(colors: [.white.opacity(0.20), .white.opacity(0), .black.opacity(0.10)], startPoint: .top, endPoint: .bottom))
+                    }
+                    blobPath.stroke(style.stroke, lineWidth: 0.5)
+                }
+                .shadow(color: hasGlow ? style.glow : .clear, radius: hasGlow ? 5 : 0, y: hasGlow ? 1.5 : 0)
+            }
+            .overlay {
+                revealRow
+                    .equatable()
+                    .mask(blobPath)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+    }
+
+    private func tick(_ date: Date) -> LiquidPillShape {
+        let drag = dragX.flatMap { x -> (center: CGFloat, option: CGRect)? in
+            let centers = options.compactMap { frames[AnyHashable($0)]?.midX }
+            guard let first = centers.min(), let last = centers.max(),
+                  let option = nearestOption(to: x).flatMap({ frames[AnyHashable($0)] }) else { return nil }
+            // Rubber-band past the first and last option.
+            let center = x < first ? first + (x - first) * 0.25 : (x > last ? last + (x - last) * 0.25 : x)
+            return (center, option)
+        }
+        if windowVisible {
+            sim.update(target: targetFrame, drag: drag, at: date.timeIntervalSinceReferenceDate)
+            sim.advance(to: date.timeIntervalSinceReferenceDate)
+        } else {
+            sim.snap(to: targetFrame, at: date.timeIntervalSinceReferenceDate)
+        }
+        return sim.shape
+    }
+
+    private var dragGesture: some Gesture {
+        DragGesture(minimumDistance: 4, coordinateSpace: .named(liquidPillRowSpace))
+            .onChanged { value in
+                guard isEnabled, !dragRejected else { return }
+                // Mostly vertical: leave it to scrolling.
+                if dragX == nil, abs(value.translation.height) > abs(value.translation.width) {
+                    dragRejected = true
+                    return
+                }
+                let ordered = options.compactMap { option -> (Option, CGFloat)? in
+                    frames[AnyHashable(option)].map { (option, $0.midX) }
+                }.sorted { $0.1 < $1.1 }
+                if dragX == nil {
+                    sim.cancelArrival()
+                    dragOption = nearestOption(to: value.startLocation.x)
+                }
+                if let current = ordered.firstIndex(where: { $0.0 == dragOption }) {
+                    let next = liquidPillDetentIndex(at: value.location.x, centers: ordered.map { $0.1 }, current: current)
+                    // A fast event can cross several boundaries.
+                    for _ in 0..<abs(next - current) { sim.onDetent() }
+                    dragOption = ordered[next].0
+                }
+                dragX = value.location.x
+            }
+            .onEnded { value in
+                defer {
+                    dragX = nil
+                    dragRejected = false
+                    dragOption = nil
+                }
+                guard dragX != nil, isEnabled, !dragRejected else { return }
+                let x = value.location.x + (value.predictedEndLocation.x - value.location.x) * 0.15
+                if let option = nearestOption(to: x), option != selected {
+                    onSelect(option)
+                }
+            }
+    }
+}
+
+// MARK: - Reusable selectable pill
+struct UniversalPillGliderItem<T: Hashable>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let item: T
+    let title: String
+    let icon: String?
+    let isSelected: Bool
+    let accentColor: Color
+    let contrastTextColor: Color
+    let action: () -> Void
+    
+    @Environment(\.pillLiquidReveal) private var isRevealCopy
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 10.5, design: .rounded))
+                }
+                Text(title)
+                    .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium, design: .rounded))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(minHeight: 26)
+            .frame(maxWidth: .infinity)
+            .background {
+                if !isRevealCopy {
+                    Capsule()
+                        .surfaceFill(LinearGradient(colors: [Color.surfaceWhite(0.08, for: colorScheme), Color.surfaceWhite(0.03, for: colorScheme)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .darkControlSurface(Capsule(), enabled: !isSelected)
+                        .overlay(
+                            Capsule().strokeBorder(
+                                LinearGradient(colors: [Color.surfaceWhite(0.10, for: colorScheme), Color.surfaceWhite(0.04, for: colorScheme)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                                lineWidth: 0.5
+                            )
+                        )
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(LiquidPillPressStyle())
+        .liquidPillOption(item)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+// MARK: - Active Row Liquid Progress Fill
+enum LiquidProgressMotion {
+    // Critically damped (bounce: 0) springs: velocity-continuous across 10 Hz ProgressGate updates,
+    // zero overshoot, and settles cleanly within ~0.30 s with no per-row timer loop.
+    static let leadSpring = Spring(duration: 0.14, bounce: 0.0)
+    static let bodySpring = Spring(duration: 0.20, bounce: 0.0)
+
+    static func animation(_ spring: Spring, reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : .spring(spring)
+    }
+}
+
+struct LiquidProgressShape: Shape {
     var progress: CGFloat
-    var flowsToLeading: Bool
+    var cornerRadius: CGFloat = 10
+    var maxBulge: CGFloat = 9
 
     var animatableData: CGFloat {
         get { progress }
         set { progress = newValue }
     }
 
-    /// Points along the front edge, top to bottom. The edge ripples and bulges most mid-pour and is flat when at rest.
-    static func edgePoints(in rect: CGRect, progress: CGFloat, flowsToLeading: Bool, segments: Int = 28) -> [CGPoint] {
-        let amount = min(max(progress, 0), 1)
-        let frontierX = flowsToLeading
-            ? rect.maxX - rect.width * amount
-            : rect.minX + rect.width * amount
-        let travel = CGFloat(sin(Double(amount) * .pi))
-        let amplitude = rect.height * 0.20 * travel
-        let bulge = rect.height * 0.16 * travel
-        let phase = Double(amount) * .pi * 1.6
-        let direction: CGFloat = flowsToLeading ? -1 : 1
-        return (0...segments).map { index -> CGPoint in
-            let y = Double(index) / Double(segments)
-            let envelope = sin(Double.pi * y)
-            let ripple = sin(2 * Double.pi * y - phase) + 0.35 * sin(4 * Double.pi * y + phase * 1.3)
-            let offset = (CGFloat(envelope * ripple) * amplitude + CGFloat(envelope) * bulge) * direction
-            return CGPoint(x: frontierX + offset, y: rect.minY + rect.height * CGFloat(y))
+    static func meniscusMetrics(in rect: CGRect, progress: CGFloat, maxBulge: CGFloat) -> (tipX: CGFloat, shoulderX: CGFloat, bulge: CGFloat)? {
+        let p = min(max(progress, 0), 1)
+        let w = rect.width * p
+        guard w > 0.5, rect.width > 1, rect.height > 1 else { return nil }
+        if p >= 0.9995 {
+            return (rect.maxX, rect.maxX, 0)
         }
+        let remaining = rect.maxX - (rect.minX + w)
+        let fadeZone = max(1, maxBulge * 2.4)
+        let tEnd = min(1, max(0, remaining / fadeZone))
+        let smoothEnd = tEnd * tEnd * (3 - 2 * tEnd)
+        let bulge = min(maxBulge, w * 0.45) * smoothEnd
+        let tipX = rect.minX + w
+        let shoulderX = max(rect.minX, tipX - bulge)
+        return (tipX, shoulderX, bulge)
     }
 
     func path(in rect: CGRect) -> Path {
-        let edge = Self.edgePoints(in: rect, progress: progress, flowsToLeading: flowsToLeading)
-        let segments = edge.count - 1
+        let p = min(max(progress, 0), 1)
+        let r = min(cornerRadius, min(rect.width, rect.height) / 2)
+        guard let m = Self.meniscusMetrics(in: rect, progress: p, maxBulge: maxBulge) else {
+            return Path()
+        }
+        if p >= 0.9995 {
+            return RoundedRectangle(cornerRadius: r).path(in: rect)
+        }
+
+        let halfH = rect.height / 2
+        let k: CGFloat = 0.58
         var path = Path()
 
-        if flowsToLeading {
-            path.move(to: edge[0])
+        if m.shoulderX >= rect.minX + r {
+            path.move(to: CGPoint(x: rect.minX, y: rect.minY + r))
+            path.addArc(
+                center: CGPoint(x: rect.minX + r, y: rect.minY + r),
+                radius: r,
+                startAngle: .degrees(180),
+                endAngle: .degrees(270),
+                clockwise: false
+            )
+            path.addLine(to: CGPoint(x: m.shoulderX, y: rect.minY))
         } else {
             path.move(to: CGPoint(x: rect.minX, y: rect.minY))
-            path.addLine(to: edge[0])
+            path.addLine(to: CGPoint(x: m.shoulderX, y: rect.minY))
         }
 
-        for index in 0..<segments {
-            let start = edge[index]
-            let end = edge[index + 1]
-            let previous = edge[max(index - 1, 0)]
-            let following = edge[min(index + 2, segments)]
-            let control1 = CGPoint(
-                x: start.x + (end.x - previous.x) / 6,
-                y: start.y + (end.y - previous.y) / 6
-            )
-            let control2 = CGPoint(
-                x: end.x - (following.x - start.x) / 6,
-                y: end.y - (following.y - start.y) / 6
-            )
-            path.addCurve(to: end, control1: control1, control2: control2)
-        }
+        path.addCurve(
+            to: CGPoint(x: m.tipX, y: rect.midY),
+            control1: CGPoint(x: m.shoulderX + m.bulge * k, y: rect.minY),
+            control2: CGPoint(x: m.tipX, y: rect.midY - halfH * k)
+        )
+        path.addCurve(
+            to: CGPoint(x: m.shoulderX, y: rect.maxY),
+            control1: CGPoint(x: m.tipX, y: rect.midY + halfH * k),
+            control2: CGPoint(x: m.shoulderX + m.bulge * k, y: rect.maxY)
+        )
 
-        if flowsToLeading {
-            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
-            path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        if m.shoulderX >= rect.minX + r {
+            path.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
+            path.addArc(
+                center: CGPoint(x: rect.minX + r, y: rect.maxY - r),
+                radius: r,
+                startAngle: .degrees(90),
+                endAngle: .degrees(180),
+                clockwise: false
+            )
         } else {
             path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
         }
@@ -3477,10 +4200,9 @@ private struct LiquidPillFillShape: Shape {
     }
 }
 
-/// A thin glossy band just behind the front edge; it grows while the liquid moves and vanishes at rest.
-private struct LiquidFrontHighlightShape: Shape {
+struct LiquidProgressMeniscusShape: Shape {
     var progress: CGFloat
-    var flowsToLeading: Bool
+    var maxBulge: CGFloat = 9
 
     var animatableData: CGFloat {
         get { progress }
@@ -3488,269 +4210,122 @@ private struct LiquidFrontHighlightShape: Shape {
     }
 
     func path(in rect: CGRect) -> Path {
-        let amount = min(max(progress, 0), 1)
-        let thickness = 2.4 * CGFloat(sin(Double(amount) * .pi))
-        guard thickness > 0.05 else { return Path() }
-        let edge = LiquidPillFillShape.edgePoints(in: rect, progress: progress, flowsToLeading: flowsToLeading)
-        let behind: CGFloat = flowsToLeading ? thickness : -thickness
+        let p = min(max(progress, 0), 1)
+        guard p > 0.004, p < 0.996,
+              let m = LiquidProgressShape.meniscusMetrics(in: rect, progress: p, maxBulge: maxBulge),
+              m.bulge > 0.25 else {
+            return Path()
+        }
+        let halfH = rect.height / 2
+        let k: CGFloat = 0.58
         var path = Path()
-        path.addLines(edge)
-        path.addLines(edge.reversed().map { CGPoint(x: $0.x + behind, y: $0.y) })
-        path.closeSubpath()
+        path.move(to: CGPoint(x: m.shoulderX, y: rect.minY))
+        path.addCurve(
+            to: CGPoint(x: m.tipX, y: rect.midY),
+            control1: CGPoint(x: m.shoulderX + m.bulge * k, y: rect.minY),
+            control2: CGPoint(x: m.tipX, y: rect.midY - halfH * k)
+        )
+        path.addCurve(
+            to: CGPoint(x: m.shoulderX, y: rect.maxY),
+            control1: CGPoint(x: m.tipX, y: rect.midY + halfH * k),
+            control2: CGPoint(x: m.shoulderX + m.bulge * k, y: rect.maxY)
+        )
         return path
     }
 }
 
-private struct LiquidFillLayer: View {
-    let progress: CGFloat
-    let flowsToLeading: Bool
-    let accentColor: Color
-    let isSelected: Bool
-
-    var body: some View {
-        let body = LiquidPillFillShape(progress: progress, flowsToLeading: flowsToLeading)
-        ZStack {
-            body.fill(
-                LinearGradient(
-                    colors: [accentColor.opacity(0.95), accentColor.opacity(0.85)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-            // Volume: lighter on top, slightly deeper underneath.
-            body.fill(
-                LinearGradient(
-                    colors: [.white.opacity(0.20), .white.opacity(0.0), .black.opacity(0.10)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-            LiquidFrontHighlightShape(progress: progress, flowsToLeading: flowsToLeading)
-                .fill(
-                    LinearGradient(
-                        colors: [.white.opacity(0.0), .white.opacity(0.55), .white.opacity(0.0)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-        }
-        .clipShape(Capsule())
-        .shadow(color: accentColor.opacity(isSelected ? 0.38 : 0), radius: 5, y: 1.5)
-        .overlay(Capsule().strokeBorder(accentColor.opacity(isSelected ? 0.6 : 0), lineWidth: 0.5))
-    }
-}
-
-/// Owns a pill's fill progress so the liquid and its label reveal animate from the same value.
-private struct LiquidSelectionReader<Content: View>: View {
-    let isSelected: Bool
-    var id: AnyHashable? = nil
-    let content: (_ progress: CGFloat, _ flowsToLeading: Bool) -> Content
-
-    @State private var progress: CGFloat
-
-    @Environment(\.pillLiquidDirection) private var pillLiquidDirection
-    @Environment(\.pillLiquidDragContext) private var dragContext
+struct ActiveJobLiquidProgressFill: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(
-        isSelected: Bool,
-        id: AnyHashable? = nil,
-        @ViewBuilder content: @escaping (_ progress: CGFloat, _ flowsToLeading: Bool) -> Content
-    ) {
-        self.isSelected = isSelected
-        self.id = id
-        self.content = content
-        _progress = State(initialValue: isSelected ? 1 : 0)
-    }
-
-    var body: some View {
-        let movingLeft = pillLiquidDirection == .trailingToLeading
-        content(progress, isSelected ? movingLeft : !movingLeft)
-            .onChange(of: isSelected) { _, selected in
-                // While dragging, pills the drag has already passed drain instantly instead of trailing behind.
-                if dragContext.isDragging && !selected && dragContext.trailing != id {
-                    var transaction = Transaction()
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) { progress = 0 }
-                    return
-                }
-                let animation: Animation? = reduceMotion ? nil
-                    : (dragContext.isDragging ? .easeOut(duration: 0.10) : .timingCurve(0.3, 0.7, 0.2, 1.0, duration: 0.5))
-                withAnimation(animation) {
-                    progress = selected ? 1 : 0
-                }
-            }
-    }
-}
-
-/// Draws a label twice: in the resting colour where there is no liquid, and in the reveal colour where the liquid has reached.
-private struct LiquidRevealLabel<Label: View>: View {
-    let progress: CGFloat
-    let flowsToLeading: Bool
-    let baseColor: Color
-    let revealColor: Color
-    let label: (Color) -> Label
-
-    var body: some View {
-        let liquid = LiquidPillFillShape(progress: progress, flowsToLeading: flowsToLeading).fill(Color.black)
-        ZStack {
-            label(baseColor)
-                .mask(
-                    Rectangle().fill(Color.black)
-                        .overlay(liquid.blendMode(.destinationOut))
-                        .compositingGroup()
-                )
-            label(revealColor)
-                .mask(liquid)
-        }
-    }
-}
-
-private struct SelectedPillDragGesture<Option: Hashable>: ViewModifier {
-    let options: [Option]
-    let selected: Option?
-    let spacing: CGFloat
-    var optionWidths: [CGFloat]? = nil
-    let onSelect: (Option) -> Void
-
-    @State private var pillLiquidDirection = PillLiquidDirection.leadingToTrailing
-    @State private var centersAtDragStart: [CGFloat] = []
-    @State private var trailingOption: Option?
-    @State private var rowWidth: CGFloat = 0
-
-    func body(content: Content) -> some View {
-        content
-            .environment(\.pillLiquidDirection, pillLiquidDirection)
-            .environment(\.pillLiquidDragContext, PillLiquidDragContext(
-                isDragging: !centersAtDragStart.isEmpty,
-                selected: selected.map { AnyHashable($0) },
-                trailing: trailingOption.map { AnyHashable($0) }
-            ))
-            .onChange(of: selected) { oldSelection, newSelection in
-                guard let oldSelection,
-                      let newSelection,
-                      let oldIndex = options.firstIndex(of: oldSelection),
-                      let newIndex = options.firstIndex(of: newSelection),
-                      oldIndex != newIndex else { return }
-                pillLiquidDirection = newIndex > oldIndex ? .leadingToTrailing : .trailingToLeading
-            }
-            .background(
-                GeometryReader { proxy in
-                    Color.clear.preference(key: PillRowWidthPreferenceKey.self, value: proxy.size.width)
-                }
-            )
-            .onPreferenceChange(PillRowWidthPreferenceKey.self) { rowWidth = $0 }
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 8)
-                .onChanged { value in
-                    guard let selected, let selectedIndex = options.firstIndex(of: selected) else { return }
-
-                    if centersAtDragStart.isEmpty {
-                        let widths = optionWidths.flatMap { $0.count == options.count ? $0 : nil }
-                            ?? Array(repeating: max(0, (rowWidth - spacing * CGFloat(options.count - 1)) / CGFloat(options.count)), count: options.count)
-                        var centers: [CGFloat] = []
-                        var x: CGFloat = 0
-                        for width in widths {
-                            centers.append(x + width / 2)
-                            x += width + spacing
-                        }
-
-                        guard abs(value.startLocation.x - centers[selectedIndex]) <= widths[selectedIndex] / 2 else { return }
-                        centersAtDragStart = centers
-                    }
-
-                    let cursorX = value.startLocation.x + value.translation.width
-                    guard let targetIndex = centersAtDragStart.indices.min(by: {
-                        abs(centersAtDragStart[$0] - cursorX) < abs(centersAtDragStart[$1] - cursorX)
-                    }), targetIndex != selectedIndex else { return }
-
-                    pillLiquidDirection = targetIndex > selectedIndex ? .leadingToTrailing : .trailingToLeading
-                    trailingOption = abs(targetIndex - selectedIndex) == 1 ? selected : nil
-                    withAnimation(.easeOut(duration: 0.10)) {
-                        onSelect(options[targetIndex])
-                    }
-                }
-                .onEnded { _ in
-                    centersAtDragStart.removeAll()
-                    trailingOption = nil
-                }
-        )
-    }
-}
-
-// MARK: - Reusable selectable pill with liquid fill
-private struct UniversalPillGliderItem<T: Hashable>: View {
-    let item: T
-    let title: String
-    let icon: String?
-    let isSelected: Bool
+    let progress: Double
     let accentColor: Color
-    let contrastTextColor: Color
-    let action: () -> Void
-    
+    var isPaused: Bool = false
+    var cornerRadius: CGFloat = 10
+
     var body: some View {
-        LiquidSelectionReader(isSelected: isSelected, id: AnyHashable(item)) { progress, flowsToLeading in
-            pillButton(progress: progress, flowsToLeading: flowsToLeading)
-        }
-    }
-    
-    private func pillButton(progress: CGFloat, flowsToLeading: Bool) -> some View {
-        Button(action: action) {
-            LiquidRevealLabel(
-                progress: progress,
-                flowsToLeading: flowsToLeading,
-                baseColor: .primary.opacity(0.85),
-                revealColor: .white
-            ) { color in
-                HStack(spacing: 4) {
-                    if let icon = icon {
-                        Image(systemName: icon)
-                            .font(.system(size: 10.5, design: .rounded))
-                    }
-                    Text(title)
-                        .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium, design: .rounded))
-                        .lineLimit(1)
-                }
-                .foregroundColor(color)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .frame(minHeight: 26)
-                .frame(maxWidth: .infinity)
-            }
-            .background(
-                ZStack {
-                    Capsule()
+        let clamped = min(max(progress, 0), 1)
+        let activeFactor: Double = isPaused ? 0.65 : 1.0
+        let isDark = colorScheme == .dark
+
+        let startFade = min(1, max(0, clamped / 0.02))
+        let endFade = min(1, max(0, (1 - clamped) / 0.04))
+        let meniscusVisibility = startFade * endFade
+
+        ZStack {
+            // Soft leading liquid tide: advances slightly sooner during motion and settles cleanly back into the body.
+            LiquidProgressShape(progress: CGFloat(clamped), cornerRadius: cornerRadius, maxBulge: 12)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            accentColor.opacity(0.05 * activeFactor),
+                            accentColor.opacity((isDark ? 0.14 : 0.11) * activeFactor)
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .animation(
+                    LiquidProgressMotion.animation(LiquidProgressMotion.leadSpring, reduceMotion: reduceMotion),
+                    value: clamped
+                )
+
+            // Main volumetric liquid body tuned for legibility under text in both themes.
+            LiquidProgressShape(progress: CGFloat(clamped), cornerRadius: cornerRadius, maxBulge: 9)
+                .fill(
+                    LinearGradient(
+                        colors: isDark
+                            ? [accentColor.opacity(0.17 * activeFactor), accentColor.opacity(0.24 * activeFactor)]
+                            : [accentColor.opacity(0.11 * activeFactor), accentColor.opacity(0.18 * activeFactor)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .overlay {
+                    LiquidProgressShape(progress: CGFloat(clamped), cornerRadius: cornerRadius, maxBulge: 9)
                         .fill(
                             LinearGradient(
-                                colors: [Color.white.opacity(0.08), Color.white.opacity(0.03)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
+                                colors: isDark
+                                    ? [.white.opacity(0.08 * activeFactor), .white.opacity(0), .black.opacity(0.10 * activeFactor)]
+                                    : [.white.opacity(0.22 * activeFactor), .white.opacity(0), accentColor.opacity(0.05 * activeFactor)],
+                                startPoint: .top,
+                                endPoint: .bottom
                             )
                         )
-                    LiquidFillLayer(progress: progress, flowsToLeading: flowsToLeading, accentColor: Color.white.opacity(0.3), isSelected: isSelected)
                 }
-            )
-            .clipShape(Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.10), Color.white.opacity(0.04)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.5
-                    )
-            )
+                .animation(
+                    LiquidProgressMotion.animation(LiquidProgressMotion.bodySpring, reduceMotion: reduceMotion),
+                    value: clamped
+                )
+
+            // Subtle luminous meniscus highlight along the curved advancing edge.
+            LiquidProgressMeniscusShape(progress: CGFloat(clamped), maxBulge: 9)
+                .stroke(
+                    LinearGradient(
+                        colors: isDark
+                            ? [.white.opacity(0.04), accentColor.opacity(0.40 * activeFactor), .white.opacity(0.26 * activeFactor), accentColor.opacity(0.36 * activeFactor), .white.opacity(0.04)]
+                            : [.white.opacity(0.08), accentColor.opacity(0.34 * activeFactor), .white.opacity(0.45 * activeFactor), accentColor.opacity(0.30 * activeFactor), .white.opacity(0.08)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    style: StrokeStyle(lineWidth: 1.0, lineCap: .round)
+                )
+                .opacity(meniscusVisibility)
+                .animation(
+                    LiquidProgressMotion.animation(LiquidProgressMotion.bodySpring, reduceMotion: reduceMotion),
+                    value: clamped
+                )
         }
-        .buttonStyle(.plain)
-        .hoverGrow(1.05)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
 // MARK: - Dedicated Folder Section Item View with Drag & Drop Targeting & Inline Customization
 private struct FolderSectionItemView: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.colorScheme) private var colorScheme
     let folder: CompressionFolder
     let isEditMode: Bool
     @Binding var selectedResultIds: Set<UUID>
@@ -3816,7 +4391,7 @@ private struct FolderSectionItemView: View {
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
-                    .background(RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.12)))
+                    .background(RoundedRectangle(cornerRadius: 4).surfaceFill(Color.surfaceWhite(0.12, for: colorScheme)))
                     .frame(maxWidth: 140)
                 } else {
                     Text(folder.name)
@@ -3893,7 +4468,7 @@ private struct FolderSectionItemView: View {
             .padding(.vertical, 5)
             .background(
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(isFolderDropTargeted ? Color.green.opacity(0.12) : Color.white.opacity(0.03))
+                    .surfaceFill(isFolderDropTargeted ? Color.green.opacity(0.12) : Color.surfaceWhite(0.03, for: colorScheme))
                     .overlay(
                         RoundedRectangle(cornerRadius: 6)
                             .strokeBorder(isFolderDropTargeted ? Color.green.opacity(0.6) : Color.clear, lineWidth: 1)
@@ -3916,7 +4491,7 @@ private struct FolderSectionItemView: View {
                     .padding(.vertical, 12)
                     .background(
                         RoundedRectangle(cornerRadius: 8)
-                            .fill(isFolderDropTargeted ? Color.green.opacity(0.08) : Color.white.opacity(0.015))
+                            .surfaceFill(isFolderDropTargeted ? Color.green.opacity(0.08) : Color.surfaceWhite(0.015, for: colorScheme))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8)
                                     .strokeBorder(
@@ -3949,7 +4524,7 @@ private struct FolderSectionItemView: View {
             }
         }
         .padding(.vertical, 2)
-        .onDrop(of: [.fileURL], isTargeted: $isFolderDropTargeted) { providers in
+        .onDrop(of: droppedFileURLTypes, isTargeted: $isFolderDropTargeted) { providers in
             extractAndProcessFolderDrop(providers: providers, targetFolderId: folder.id)
         }
     }
@@ -4038,6 +4613,7 @@ private struct FolderSectionItemView: View {
 // MARK: - Reusable History Row Item
 private struct QuickPopoverHistoryRowItem: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.colorScheme) private var colorScheme
     let item: CompressionResult
     let isEditMode: Bool
     @Binding var selectedResultIds: Set<UUID>
@@ -4049,7 +4625,11 @@ private struct QuickPopoverHistoryRowItem: View {
         let label: String
         let fillOpacity: Double
 
-        if sizeDifference < 0 {
+        if item.skipped == true {
+            tint = .secondary
+            label = String(localized: "Skipped")
+            fillOpacity = 0.03
+        } else if sizeDifference < 0 {
             tint = state.accentColor
             label = String(format: "-%.0f%%", item.percentSaved)
             fillOpacity = 0.07
@@ -4097,7 +4677,7 @@ private struct QuickPopoverHistoryRowItem: View {
                 .accessibilityLabel(isSelected ? Text("Deselect item") : Text("Select item"))
             }
             
-            FileThumbnailView(url: item.outputURL, mediaType: item.mediaType, size: 30)
+            FileThumbnailView(url: item.outputURL, mediaType: item.mediaType, size: 30, usesDarkControlSurface: true)
             
             VStack(alignment: .leading, spacing: 2.5) {
                 Text(item.fileName)
@@ -4106,6 +4686,9 @@ private struct QuickPopoverHistoryRowItem: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 
+                if let caption = item.outcomeCaption {
+                    Text(caption).font(.system(size: 11)).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 HStack(spacing: 5) {
                     Text(item.formattedOriginalSize)
                         .font(.system(size: 11, design: .rounded))
@@ -4136,9 +4719,11 @@ private struct QuickPopoverHistoryRowItem: View {
                         .font(.system(size: 10.5, weight: .medium, design: .rounded))
                         .foregroundColor(.secondary)
                         .frame(width: 28, height: 28)
+                        .background(Color.clear.darkControlSurface(RoundedRectangle(cornerRadius: 7), borderless: true))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(item.skipped == true)
                 .help("Open Before/After Comparison Inspector")
                 .accessibilityLabel("Compare before and after")
                 
@@ -4149,6 +4734,7 @@ private struct QuickPopoverHistoryRowItem: View {
                         .font(.system(size: 10.5, weight: .medium, design: .rounded))
                         .foregroundColor(.secondary)
                         .frame(width: 28, height: 28)
+                        .background(Color.clear.darkControlSurface(RoundedRectangle(cornerRadius: 7), borderless: true))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -4158,9 +4744,17 @@ private struct QuickPopoverHistoryRowItem: View {
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 6)
-        .background(isSelected ? state.accentColor.opacity(0.08) : Color.white.opacity(isHovered ? 0.025 : 0.008))
+        .background {
+            if colorScheme == .dark && !isSelected {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.clear)
+                    .darkControlSurface(RoundedRectangle(cornerRadius: 8), highlighted: isHovered)
+            } else {
+                Rectangle().surfaceFill(isSelected ? state.accentColor.opacity(0.08) : Color.surfaceWhite(isHovered ? 0.025 : 0.008, for: colorScheme))
+            }
+        }
         .overlay(alignment: .bottom) {
-            Rectangle().fill(Color.white.opacity(0.045)).frame(height: 0.5)
+            Rectangle().fill(Color.surfaceWhite(0.045, for: colorScheme)).frame(height: 0.5)
         }
         .onHover { h in
             withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
@@ -4176,6 +4770,7 @@ private struct QuickPopoverHistoryRowItem: View {
 // MARK: - Staged Queue Row Item with Per-File Custom Settings
 private struct StagedQueueRowItem: View {
     @EnvironmentObject var state: AppState
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var item: StagedQueueItem
     @State private var showSettingsSheet: Bool = false
     @State private var isHovered: Bool = false
@@ -4184,7 +4779,7 @@ private struct StagedQueueRowItem: View {
         HStack(spacing: 8) {
             ZStack {
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(Color.white.opacity(0.06))
+                    .surfaceFill(Color.surfaceWhite(0.06, for: colorScheme))
                     .frame(width: 28, height: 28)
                 
                 Image(systemName: iconForMediaType(item.mediaType))
@@ -4229,8 +4824,8 @@ private struct StagedQueueRowItem: View {
                 .foregroundColor(.white)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)
-                .background(Capsule().fill(Color.white.opacity(0.08)))
-                .overlay(Capsule().strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5))
+                .background(Capsule().surfaceFill(Color.surfaceWhite(0.08, for: colorScheme)))
+                .overlay(Capsule().strokeBorder(Color.surfaceWhite(0.12, for: colorScheme), lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .popover(isPresented: $showSettingsSheet, arrowEdge: .trailing) {
@@ -4256,8 +4851,8 @@ private struct StagedQueueRowItem: View {
             ZStack {
                 NonDraggableArea()
                 RoundedRectangle(cornerRadius: 8)
-                    .fill(Color.white.opacity(isHovered ? 0.05 : 0.03))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.06), lineWidth: 0.5))
+                    .surfaceFill(Color.surfaceWhite(isHovered ? 0.05 : 0.03, for: colorScheme))
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.surfaceWhite(0.06, for: colorScheme), lineWidth: 0.5))
             }
         )
         .onHover { h in
