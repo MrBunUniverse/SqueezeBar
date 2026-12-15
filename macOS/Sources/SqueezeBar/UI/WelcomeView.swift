@@ -86,7 +86,10 @@ public final class WelcomeWindowController: NSObject, NSWindowDelegate, Observab
     private func activate(_ url: URL) throws {
         let scoped = url.startAccessingSecurityScopedResource()
         do {
-            _ = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+            guard try url.checkResourceIsReachable(),
+                  FileManager.default.isReadableFile(atPath: url.path) else {
+                throw CocoaError(.fileReadNoPermission)
+            }
         } catch {
             if scoped { url.stopAccessingSecurityScopedResource() }
             throw error

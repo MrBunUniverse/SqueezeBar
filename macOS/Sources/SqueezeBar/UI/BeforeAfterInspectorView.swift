@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import AVFoundation
+import ImageIO
 import QuickLookThumbnailing
 
 public struct BeforeAfterInspectorView: View {
@@ -923,12 +924,15 @@ public struct BeforeAfterInspectorView: View {
         
         if result.mediaType == .video {
             await videoEngine.load(originalURL: result.originalURL, compressedURL: result.outputURL)
+            return
         } else if result.mediaType == .audio {
             await audioEngine.load(originalURL: result.originalURL, compressedURL: result.outputURL)
+            return
         }
         
-        let orig = await loadMediaPreview(url: result.originalURL, mediaType: result.mediaType)
-        let comp = await loadMediaPreview(url: result.outputURL, mediaType: result.mediaType)
+        async let origTask = loadMediaPreview(url: result.originalURL, mediaType: result.mediaType)
+        async let compTask = loadMediaPreview(url: result.outputURL, mediaType: result.mediaType)
+        let (orig, comp) = await (origTask, compTask)
         
         await MainActor.run {
             self.originalImage = orig
@@ -937,8 +941,22 @@ public struct BeforeAfterInspectorView: View {
     }
     
     private func loadMediaPreview(url: URL, mediaType: MediaType) async -> NSImage? {
-        if mediaType == .image, let img = NSImage(contentsOf: url) {
-            return img
+        if mediaType == .image {
+            return await Task.detached(priority: .userInitiated) { () -> NSImage? in
+                let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+                if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) {
+                    let thumbOpts: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceShouldCache: false,
+                        kCGImageSourceThumbnailMaxPixelSize: 2400
+                    ]
+                    if let cgImg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) {
+                        return NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
+                    }
+                }
+                return NSImage(contentsOf: url)
+            }.value
         }
         
         let request = QLThumbnailGenerator.Request(
