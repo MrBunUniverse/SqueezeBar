@@ -595,3 +595,115 @@ public struct CompressionConfiguration: Sendable {
         return imageQuality
     }
 }
+
+// MARK: - User Compression Profile
+public struct CompressionProfile: Identifiable, Codable, Equatable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var imageQuality: Double
+    public var imageResolutionScale: Double
+    public var imageFormatPolicy: ImageFormatPolicy
+    public var videoQuality: Double
+    public var videoResolutionScale: Double
+    public var videoCodec: VideoCodecPreference
+    public var videoFramerate: VideoFramerateOption
+    public var videoRemoveAudio: Bool
+    public var gifFramerate: GIFFramerateOption
+    public var audioBitrate: AudioBitratePreference
+    public var pdfDPI: PDFDPIOption
+    public var pdfImageQuality: Double
+    public var pdfGrayscale: Bool
+    public var pdfStripMetadata: Bool
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        imageQuality: Double = 0.80,
+        imageResolutionScale: Double = 1.0,
+        imageFormatPolicy: ImageFormatPolicy = .preserveOriginal,
+        videoQuality: Double = 0.75,
+        videoResolutionScale: Double = 1.0,
+        videoCodec: VideoCodecPreference = .hevc,
+        videoFramerate: VideoFramerateOption = .original,
+        videoRemoveAudio: Bool = false,
+        gifFramerate: GIFFramerateOption = .half15,
+        audioBitrate: AudioBitratePreference = .k128,
+        pdfDPI: PDFDPIOption = .dpi150,
+        pdfImageQuality: Double = 0.75,
+        pdfGrayscale: Bool = false,
+        pdfStripMetadata: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.imageQuality = imageQuality
+        self.imageResolutionScale = imageResolutionScale
+        self.imageFormatPolicy = imageFormatPolicy
+        self.videoQuality = videoQuality
+        self.videoResolutionScale = videoResolutionScale
+        self.videoCodec = videoCodec
+        self.videoFramerate = videoFramerate
+        self.videoRemoveAudio = videoRemoveAudio
+        self.gifFramerate = gifFramerate
+        self.audioBitrate = audioBitrate
+        self.pdfDPI = pdfDPI
+        self.pdfImageQuality = pdfImageQuality
+        self.pdfGrayscale = pdfGrayscale
+        self.pdfStripMetadata = pdfStripMetadata
+    }
+
+    public static var defaults: [CompressionProfile] {
+        [
+            CompressionProfile(
+                name: String(localized: "Balanced"),
+                imageQuality: 0.80,
+                imageResolutionScale: 1.0,
+                imageFormatPolicy: .preserveOriginal,
+                videoQuality: 0.75,
+                videoResolutionScale: 1.0,
+                videoCodec: .hevc,
+                videoFramerate: .original,
+                videoRemoveAudio: false,
+                gifFramerate: .half15,
+                audioBitrate: .k128,
+                pdfDPI: .dpi150,
+                pdfImageQuality: 0.75,
+                pdfGrayscale: false,
+                pdfStripMetadata: true
+            ),
+            CompressionProfile(
+                name: String(localized: "Compact"),
+                imageQuality: 0.60,
+                imageResolutionScale: 0.75,
+                imageFormatPolicy: .heicModern,
+                videoQuality: 0.55,
+                videoResolutionScale: 0.75,
+                videoCodec: .hevc,
+                videoFramerate: .fps30,
+                videoRemoveAudio: false,
+                gifFramerate: .compact10,
+                audioBitrate: .k64,
+                pdfDPI: .dpi72,
+                pdfImageQuality: 0.55,
+                pdfGrayscale: false,
+                pdfStripMetadata: true
+            ),
+            CompressionProfile(
+                name: String(localized: "High Quality"),
+                imageQuality: 0.90,
+                imageResolutionScale: 1.0,
+                imageFormatPolicy: .preserveOriginal,
+                videoQuality: 0.90,
+                videoResolutionScale: 1.0,
+                videoCodec: .hevc,
+                videoFramerate: .original,
+                videoRemoveAudio: false,
+                gifFramerate: .smooth24,
+                audioBitrate: .k256,
+                pdfDPI: .dpi300,
+                pdfImageQuality: 0.90,
+                pdfGrayscale: false,
+                pdfStripMetadata: false
+            )
+        ]
+    }
+}

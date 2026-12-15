@@ -174,10 +174,10 @@ public struct QuickPopoverView: View {
 
     @State private var isWindowDropTargeted: Bool = false
     @State private var activeFormatCategory: MediaFormatCategory = .images
-    @State private var isFormatDrawerExpanded: Bool = false
+    @State private var isFormatDrawerExpanded: Bool = true
     @State private var formatDrawerHeight: CGFloat = 0
-    @State private var isFormatDrawerDisabled: Bool = true
-    private let activitySectionSpacing: CGFloat = 14
+    @State private var isFormatDrawerDisabled: Bool = false
+    private let activitySectionSpacing: CGFloat = 12
     
     // Project Folders & Batch Edit State
     @State private var isEditMode: Bool = false
@@ -190,8 +190,25 @@ public struct QuickPopoverView: View {
     @State private var showResetStatsConfirmation: Bool = false
     
     // Liquid Glass Collective Hover States (Apple-like Focus Bounce)
-    @State private var hoveredTargetLimitMode: TargetSizeMode? = nil
+    @State private var isCreatingProfile: Bool = false
+    @State private var isRenamingProfile: Bool = false
+    @State private var profileNameDraft: String = ""
+    @State private var selectedSettingsCategory: SettingsCategory = .general
     @State private var hoveredUIScaleOption: UIScaleOption? = nil
+
+    enum SettingsCategory: String, CaseIterable {
+        case general = "General"
+        case appearance = "Appearance"
+        case system = "System"
+
+        var displayName: String {
+            switch self {
+            case .general: return String(localized: "General")
+            case .appearance: return String(localized: "Appearance")
+            case .system: return String(localized: "System")
+            }
+        }
+    }
     
     enum PopoverTab: String, CaseIterable {
         case activity = "Activity"
@@ -351,9 +368,12 @@ public struct QuickPopoverView: View {
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(spacing: activitySectionSpacing) {
                     if selectedTab == .activity {
-                        VStack(spacing: 0) {
-                            statsSummaryCard
-                            activeFormatSettingsDeck
+                        VStack(spacing: 10) {
+                            wideDropBoxCard
+                            VStack(spacing: 0) {
+                                controlCenterMediaBar
+                                activeFormatSettingsDeck
+                            }
                         }
                         
                         if !jobs.activeJobs.isEmpty {
@@ -517,63 +537,306 @@ public struct QuickPopoverView: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    // MARK: - Live Format Selector Cards (Images, Video, Audio, PDF)
-    private var statsSummaryCard: some View {
-        HStack(spacing: 6) {
-            profileTile(.images, icon: "photo", primary: state.imageFormatPolicy.displayName, secondary: state.imageResolutionScale < 1 ? String(localized: "\(Int(state.imageQualitySlider * 100))% · \(Int(state.imageResolutionScale * 100))% size") : String(localized: "\(Int(state.imageQualitySlider * 100))% quality"))
-            profileTile(.videos, icon: "film", primary: state.videoCodec == .hevc ? "HEVC" : (state.videoCodec == .h264 ? "H.264" : "GIF"), secondary: state.videoFramerate == .original ? String(localized: "\(Int(state.videoQualitySlider * 100))% quality") : "\(state.videoFramerate.displayName) · \(Int(state.videoQualitySlider * 100))%")
-            profileTile(.audio, icon: "waveform", primary: state.audioBitrate.shortName, secondary: state.stripMetadata ? String(localized: "Metadata removed") : String(localized: "Metadata kept"))
-            profileTile(.pdf, icon: "doc.text.fill", primary: "\(Int(state.pdfDPI.dpiValue)) DPI", secondary: state.pdfGrayscale ? String(localized: "\(Int(state.pdfImageQuality * 100))% quality · Grayscale") : String(localized: "\(Int(state.pdfImageQuality * 100))% quality"))
+    // MARK: - Wide Drop Box + Merged Profile & Media Settings
+    private var wideDropBoxCard: some View {
+        HStack(spacing: 12) {
+            Button {
+                chooseFilesToSqueeze()
+            } label: {
+                HStack(spacing: 11) {
+                    ZStack {
+                        Circle()
+                            .fill(state.accentColor.opacity(isDropTargeted ? 0.28 : 0.16))
+                            .frame(width: 34, height: 34)
+                        Image(systemName: isDropTargeted ? "arrow.down.circle.fill" : "arrow.down")
+                            .font(.system(size: 14, weight: .semibold, design: .rounded))
+                            .foregroundColor(state.accentColor)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isDropTargeted ? "Release to Squeeze" : "Drop files to squeeze")
+                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                        Text("Images, video, audio or PDF — or click to choose")
+                            .font(.system(size: 10.5, design: .rounded))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                state.squeezeClipboard()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "doc.on.clipboard")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                    Text("⌘V")
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                }
+                .foregroundColor(.primary.opacity(0.9))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule()
+                        .surfaceFill(Color.surfaceWhite(0.08, for: colorScheme))
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.surfaceWhite(0.11, for: colorScheme), lineWidth: 0.5)
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .help("Squeeze image or files from Clipboard (⌘V)")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity, minHeight: 74, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 14)
+                .surfaceFill(isDropTargeted ? state.accentColor.opacity(0.12) : Color.surfaceWhite(0.035, for: colorScheme))
+                .darkControlSurface(RoundedRectangle(cornerRadius: 14), enabled: !isDropTargeted, dash: [4])
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .strokeBorder(
+                            isDropTargeted ? state.accentColor.opacity(0.75) : (colorScheme == .dark ? Color.white.opacity(0.14) : Color.surfaceWhite(0.16, for: colorScheme)),
+                            style: StrokeStyle(lineWidth: isDropTargeted ? 1.5 : 1, dash: isDropTargeted ? [] : [4])
+                        )
+                )
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 14))
+        .animation(.spring(response: 0.26, dampingFraction: 0.78), value: isDropTargeted)
+        .onDrop(of: droppedFileURLTypes, isTargeted: $isDropTargeted) { providers in
+            extractAndProcess(providers: providers)
+        }
+        .help("Drop files here, or click to choose files to compress")
+    }
+
+    private var profileInlineSection: some View {
+        let activeName = state.activeProfile?.name ?? String(localized: "Profile")
+
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Label("Profile", systemImage: "slider.horizontal.below.rectangle")
+                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .foregroundColor(.primary)
+
+                if state.hasUnsavedProfileChanges {
+                    Text("Edited")
+                        .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                        .foregroundColor(.secondary)
+                }
+
+                Spacer(minLength: 4)
+
+                if state.hasUnsavedProfileChanges {
+                    Button {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
+                            state.updateActiveProfile()
+                        }
+                    } label: {
+                        Text("Save")
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .foregroundColor(state.accentColor)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(state.accentColor.opacity(0.16)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Save current settings to \(activeName)")
+                }
+
+                Button {
+                    profileNameDraft = ""
+                    isRenamingProfile = false
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                        isCreatingProfile.toggle()
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .foregroundColor(.secondary)
+                        .frame(width: 20, height: 20)
+                        .background(Circle().fill(Color.surfaceWhite(0.07, for: colorScheme)))
+                }
+                .buttonStyle(.plain)
+                .help("Save current preferences as a new profile")
+
+                Menu {
+                    if state.hasUnsavedProfileChanges {
+                        Button("Update \"\(activeName)\"") {
+                            state.updateActiveProfile()
+                        }
+                    }
+                    Button("New Profile from Current…") {
+                        profileNameDraft = ""
+                        isRenamingProfile = false
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                            isCreatingProfile = true
+                        }
+                    }
+                    if let active = state.activeProfile {
+                        Button("Rename \"\(active.name)\"…") {
+                            profileNameDraft = active.name
+                            isCreatingProfile = false
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                                isRenamingProfile = true
+                            }
+                        }
+                        if state.profiles.count > 1 {
+                            Divider()
+                            Button("Delete \"\(active.name)\"", role: .destructive) {
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
+                                    state.deleteProfile(id: active.id)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundColor(.secondary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Manage Profiles")
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(state.profiles) { profile in
+                        let isSelected = state.activeProfile?.id == profile.id
+                        Button {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
+                                state.selectProfile(profile.id)
+                            }
+                        } label: {
+                            Text(profile.name)
+                                .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium, design: .rounded))
+                                .foregroundColor(isSelected ? state.contrastTextColor : .secondary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4.5)
+                                .background(
+                                    Capsule()
+                                        .fill(isSelected ? state.accentColor : Color.surfaceWhite(0.06, for: colorScheme))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if isCreatingProfile || isRenamingProfile {
+                profileNameEditorBar
+            }
+        }
+        .drawerSection()
+    }
+
+    private var profileNameEditorBar: some View {
+        HStack(spacing: 8) {
+            TextField(isRenamingProfile ? "Rename profile" : "New profile name", text: $profileNameDraft)
+                .textFieldStyle(.plain)
+                .font(.system(size: 11.5, design: .rounded))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(Color.surfaceWhite(0.07, for: colorScheme))
+                )
+                .onSubmit { commitProfileNameEditor() }
+
+            Button(isRenamingProfile ? "Rename" : "Save") {
+                commitProfileNameEditor()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .semibold, design: .rounded))
+            .foregroundColor(state.contrastTextColor)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(state.accentColor))
+
+            Button("Cancel") {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                    isCreatingProfile = false
+                    isRenamingProfile = false
+                }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium, design: .rounded))
+            .foregroundColor(.secondary)
+        }
+        .padding(9)
+        .background(
+            RoundedRectangle(cornerRadius: 12)
+                .surfaceFill(Color.black.opacity(colorScheme == .dark ? 0.30 : 0.20))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(Color.surfaceWhite(0.08, for: colorScheme), lineWidth: 0.5)
+                )
+        )
+    }
+
+    private func commitProfileNameEditor() {
+        withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
+            if isRenamingProfile, let active = state.activeProfile {
+                state.renameProfile(id: active.id, to: profileNameDraft)
+            } else {
+                state.saveNewProfile(name: profileNameDraft)
+            }
+            isCreatingProfile = false
+            isRenamingProfile = false
+            profileNameDraft = ""
         }
     }
 
-    private func profileTile(_ category: MediaFormatCategory, icon: String, primary: String, secondary: String) -> some View {
-        let title = category.displayName
-        let isExpanded = activeFormatCategory == category && isFormatDrawerExpanded
-
-        return Button {
-            if isExpanded {
-                isFormatDrawerExpanded = false
-            } else {
-                activeFormatCategory = category
-                isFormatDrawerExpanded = true
-            }
-        } label: {
-            LiveProfileGlowCard(accentColor: .white, isSelected: isExpanded) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 4) {
-                        Image(systemName: icon)
-                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                            .foregroundColor(.primary.opacity(0.85))
-                        Text(title)
-                            .font(.system(size: 11, weight: .semibold, design: .rounded))
-                            .foregroundColor(isExpanded ? .primary : .secondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                        Spacer(minLength: 2)
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 7, weight: .bold, design: .rounded))
-                            .foregroundColor(isExpanded ? .primary : .secondary.opacity(0.85))
+    private var controlCenterMediaBar: some View {
+        HStack(spacing: 2) {
+            ForEach(MediaFormatCategory.allCases, id: \.self) { category in
+                let isSelected = activeFormatCategory == category
+                Button {
+                    if isSelected {
+                        isFormatDrawerExpanded.toggle()
+                    } else {
+                        activeFormatCategory = category
+                        isFormatDrawerExpanded = true
                     }
-                    .frame(height: 16)
-
-                    Text(primary)
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .foregroundColor(.primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.78)
-
-                    Text(secondary)
-                        .font(.system(size: 10.5, design: .rounded))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.78)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(category.displayName)
+                            .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium, design: .rounded))
+                        if isSelected {
+                            Image(systemName: isFormatDrawerExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 7.5, weight: .bold, design: .rounded))
+                                .opacity(0.75)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 26)
+                    .contentShape(Capsule())
                 }
+                .buttonStyle(LiquidPillPressStyle())
+                .liquidPillOption(category)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .buttonStyle(.plain)
-        .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
-        .help("Click to toggle \(title) compression settings")
+        .modifier(SelectedPillDragGesture(options: MediaFormatCategory.allCases, selected: activeFormatCategory, style: .tab) { category in
+            activeFormatCategory = category
+            isFormatDrawerExpanded = true
+        })
+        .padding(2)
+        .background(
+            Capsule()
+                .surfaceFill(Color.black.opacity(colorScheme == .dark ? 0.34 : 0.24))
+                .overlay(Capsule().strokeBorder(Color.surfaceWhite(0.08, for: colorScheme), lineWidth: 0.5))
+        )
+        .clipShape(Capsule())
     }
     
     // MARK: - Failed Files (kept until dismissed so errors aren't missed)
@@ -886,15 +1149,8 @@ public struct QuickPopoverView: View {
     private var recentHistorySection: some View {
         // Lazy: a history of 50 results would otherwise build 50 rows and 50 thumbnail tasks on open.
         LazyVStack(alignment: .leading, spacing: 8) {
-            if !(state.recentResults.isEmpty && state.customFolders.isEmpty) {
-                VStack(spacing: 8) {
-                    compactDropStrip
-                    squeezeClipboardButton
-                }
-
-                if !state.stagedQueue.isEmpty {
-                    customQueueSection
-                }
+            if !(state.recentResults.isEmpty && state.customFolders.isEmpty), !state.stagedQueue.isEmpty {
+                customQueueSection
             }
 
             // Header Bar
@@ -1250,13 +1506,7 @@ public struct QuickPopoverView: View {
     @State private var isQueueDropTargeted: Bool = false
     
     private var emptyHistoryView: some View {
-        VStack(spacing: 14) {
-            // 1. Quick Squeeze Area (Top Zone - Instant Compression)
-            quickSqueezeZone
-            
-            // 2. Custom Queue Area (Under Quick Squeeze - Stage & Customize Per File)
-            customQueueSection
-        }
+        customQueueSection
     }
     
     // MARK: - Quick Squeeze Zone (Instant 1-Drop Compression)
@@ -1534,46 +1784,8 @@ public struct QuickPopoverView: View {
     }
 
     private var formatSettingsContent: some View {
-        VStack(spacing: 8) {
-            // Header with Format Badge & Done Collapse Button
-            HStack(spacing: 6) {
-                HStack(spacing: 5) {
-                    Image(systemName: activeFormatCategory == .images ? "photo" : (activeFormatCategory == .videos ? "film" : (activeFormatCategory == .audio ? "waveform" : "doc.text.fill")))
-                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                        .foregroundColor(formatAccentColor(for: activeFormatCategory))
-                    Text("\(activeFormatCategory.displayName) Settings")
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
-                        .foregroundColor(.primary)
-                }
-
-                Spacer()
-
-                Button {
-                    isFormatDrawerExpanded = false
-                } label: {
-                    HStack(spacing: 3.5) {
-                        Text("Done")
-                            .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        Image(systemName: "chevron.up")
-                            .font(.system(size: 8, weight: .bold, design: .rounded))
-                    }
-                    .foregroundColor(Color.primary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(
-                        Capsule()
-                            .surfaceFill(Color.surfaceWhite(0.10, for: colorScheme))
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(Color.surfaceWhite(0.18, for: colorScheme), lineWidth: 0.5)
-                            )
-                    )
-                }
-                .buttonStyle(.plain)
-                .help("Collapse Format Controls")
-            }
-            .padding(.horizontal, 2)
-
+        VStack(spacing: 2) {
+            profileInlineSection
             if activeFormatCategory == .images {
                 imageSettingsCard
             } else if activeFormatCategory == .videos {
@@ -1584,7 +1796,8 @@ public struct QuickPopoverView: View {
                 pdfSettingsCard
             }
         }
-        .padding(10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
     }
 
     private func formatAccentColor(for category: MediaFormatCategory) -> Color {
@@ -1596,170 +1809,9 @@ public struct QuickPopoverView: View {
         generalSettingsCard
     }
     
-    // MARK: - Smart Target Size Automation Card
-    private func targetSizeAutomationCard(for category: MediaFormatCategory) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            targetSizeHeader
-            targetSizeGliderBar
-            
-            if state.targetSizeMode == .custom {
-                customTargetSizeSlider
-            }
-            
-            if state.targetSizeMode != .off {
-                Label(targetSizeAutomaticNote(for: category), systemImage: "wand.and.stars")
-                    .font(.system(size: 10.5, design: .rounded))
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                
-                targetSizeToggles(for: category)
-            }
-        }
-        .drawerSection()
-    }
-    
-    private func targetSizeAutomaticNote(for category: MediaFormatCategory) -> String {
-        switch category {
-        case .images: return String(localized: "Image quality is chosen automatically to fit the limit.")
-        case .videos: return String(localized: "Video bitrate is chosen automatically to fit the limit.")
-        case .audio: return String(localized: "Audio bitrate is chosen automatically to fit the limit.")
-        case .pdf: return String(localized: "DPI and image quality act as upper limits; they're lowered only if needed.")
-        }
-    }
-    
-    private var targetSizeHeader: some View {
-        HStack {
-            Label("Target Size Limit", systemImage: "target")
-                .font(.system(size: 11, weight: .bold, design: .rounded))
-            Spacer()
-            if let targetMB = state.targetSizeMode.targetMegabytes ?? (state.targetSizeMode == .custom ? state.customTargetSizeMB : nil) {
-                Text(String(format: "≤ %.0f MB", targetMB))
-                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                    .foregroundColor(state.accentColor)
-            } else {
-                Text("Manual Quality")
-                    .font(.system(size: 10.5, weight: .regular, design: .rounded))
-                    .foregroundColor(.secondary)
-            }
-        }
-    }
-    
-    private var targetSizeGliderBar: some View {
-        GeometryReader { proxy in
-            let modes = TargetSizeMode.allCases
-            let spacing: CGFloat = 4
-            let available = proxy.size.width - spacing * CGFloat(modes.count - 1)
-            let baseWidth = available / CGFloat(modes.count)
-            let manualSelected = state.targetSizeMode == .off
-            let manualWidth = baseWidth * (manualSelected ? 1.28 : 0.62)
-            let otherWidth = (available - manualWidth) / CGFloat(modes.count - 1)
-
-            HStack(spacing: spacing) {
-                ForEach(modes, id: \.self) { mode in
-                    let isSelected = state.targetSizeMode == mode
-                    let isHovered = hoveredTargetLimitMode == mode
-                    let isOtherHovered = hoveredTargetLimitMode != nil && !isHovered
-                    let title = mode == .off
-                        ? (isSelected ? String(localized: "Manual") : String(localized: "M", comment: "Single-letter abbreviation of Manual on a narrow pill"))
-                        : (mode == .custom ? String(localized: "Custom") : (mode.targetMegabytes.map { String(localized: "\(Int($0)) MB") } ?? mode.displayName))
-
-                    UniversalPillGliderItem(
-                        item: mode,
-                        title: title,
-                        icon: isSelected ? "checkmark" : nil,
-                        isSelected: isSelected,
-                        accentColor: state.accentColor,
-                        contrastTextColor: state.contrastTextColor
-                    ) {
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
-                            state.targetSizeMode = mode
-                        }
-                    }
-                    .frame(width: mode == .off ? manualWidth : otherWidth)
-                    .accessibilityLabel(mode == .off ? String(localized: "Manual") : title)
-                    .scaleEffect(isHovered ? 1.015 : 1.0)
-                    .opacity(isOtherHovered ? 0.88 : 1.0)
-                    .animation(.interactiveSpring(response: 0.22, dampingFraction: 0.86), value: hoveredTargetLimitMode)
-                    .onHover { hovering in
-                        withAnimation(.interactiveSpring(response: 0.22, dampingFraction: 0.86)) {
-                            if hovering {
-                                hoveredTargetLimitMode = mode
-                            } else if hoveredTargetLimitMode == mode {
-                                hoveredTargetLimitMode = nil
-                            }
-                        }
-                    }
-                }
-            }
-            .modifier(SelectedPillDragGesture(
-                options: modes,
-                selected: state.targetSizeMode
-            ) { mode in
-                state.targetSizeMode = mode
-            })
-        }
-        .frame(height: 26)
-    }
-    
-    private var customTargetSizeSlider: some View {
-        VStack(spacing: 3) {
-            HStack {
-                Text("Custom Max Size")
-                    .font(.system(size: 10.5, design: .rounded))
-                    .foregroundColor(.secondary)
-                Spacer()
-                Text(String(format: "%.0f MB", state.customTargetSizeMB))
-                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                    .foregroundColor(state.accentColor)
-            }
-            
-            LiquidGlassSlider(
-                value: Binding(
-                    get: { state.customTargetSizeMB },
-                    set: { newVal in
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
-                            state.customTargetSizeMB = newVal
-                        }
-                    }
-                ),
-                range: 1.0...200.0,
-                step: 1.0,
-                accentColor: state.accentColor
-            )
-        }
-        .padding(.top, 1)
-    }
-    
-    @ViewBuilder
-    private func targetSizeToggles(for category: MediaFormatCategory) -> some View {
-        Divider()
-            .opacity(0.12)
-            .padding(.vertical, 1)
-        
-        VStack(spacing: 5) {
-            LiquidGlassToggleRow(
-                title: "Lock Original Resolution",
-                subtitle: state.preserveResolutionInTargetMode ? "Keeps 100% dimensions and compresses quality/bitrate" : "Allows smart downscaling + bitrate reduction",
-                icon: "aspectratio",
-                isOn: $state.preserveResolutionInTargetMode
-            )
-            
-            if category == .videos {
-                LiquidGlassToggleRow(
-                    title: "Lock Original Audio Quality",
-                    subtitle: state.preserveAudioQualityInTargetMode ? "Keeps standard 128 kbps audio" : "Dynamically scales audio to maximize video quality",
-                    icon: "waveform",
-                    isOn: $state.preserveAudioQualityInTargetMode
-                )
-            }
-        }
-    }
-    
     // MARK: - Image Settings
     private var imageSettingsCard: some View {
-        VStack(spacing: 8) {
-            targetSizeAutomationCard(for: .images)
-            
+        VStack(spacing: 2) {
             // Quality Slider Card
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
@@ -1777,33 +1829,8 @@ public struct QuickPopoverView: View {
                     step: 0.05,
                     accentColor: state.accentColor
                 )
-                
-                // Quick preset pills with matched geometry glider
-                HStack(spacing: 4) {
-                    ForEach(QualityPreset.allCases, id: \.self) { preset in
-                        UniversalPillGliderItem(
-                            item: preset,
-                            title: preset.displayName,
-                            icon: nil,
-                            isSelected: state.imageQualityPreset == preset,
-                            accentColor: state.accentColor,
-                            contrastTextColor: state.contrastTextColor
-                        ) {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.75)) {
-                                state.imageQualityPreset = preset
-                            }
-                        }
-                    }
-                }
-                .modifier(SelectedPillDragGesture(
-                    options: QualityPreset.allCases,
-                    selected: state.imageQualityPreset
-                ) { preset in
-                    state.imageQualityPreset = preset
-                })
             }
             .drawerSection()
-            .targetSizeLocked(state: state, what: String(localized: "quality"))
             
             // Resolution Slider Card
             VStack(alignment: .leading, spacing: 7) {
@@ -1905,9 +1932,7 @@ public struct QuickPopoverView: View {
     
     // MARK: - Video Settings
     private var videoSettingsCard: some View {
-        VStack(spacing: 8) {
-            targetSizeAutomationCard(for: .videos)
-            
+        VStack(spacing: 2) {
             // Video Quality / Bitrate Slider
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
@@ -1925,33 +1950,8 @@ public struct QuickPopoverView: View {
                     step: 0.05,
                     accentColor: state.accentColor
                 )
-                
-                // Quick preset pills with matched geometry glider
-                HStack(spacing: 4) {
-                    ForEach(QualityPreset.allCases, id: \.self) { preset in
-                        UniversalPillGliderItem(
-                            item: preset,
-                            title: preset.displayName,
-                            icon: nil,
-                            isSelected: state.videoQualityPreset == preset,
-                            accentColor: state.accentColor,
-                            contrastTextColor: state.contrastTextColor
-                        ) {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.75)) {
-                                state.videoQualityPreset = preset
-                            }
-                        }
-                    }
-                }
-                .modifier(SelectedPillDragGesture(
-                    options: QualityPreset.allCases,
-                    selected: state.videoQualityPreset
-                ) { preset in
-                    state.videoQualityPreset = preset
-                })
             }
             .drawerSection()
-            .targetSizeLocked(state: state, what: String(localized: "bitrate"))
             
             // Video Resolution Slider Card
             VStack(alignment: .leading, spacing: 7) {
@@ -2164,40 +2164,49 @@ public struct QuickPopoverView: View {
                         .foregroundColor(state.accentColor)
                 }
                 
-                // Bitrate pills with matched geometry glider
-                HStack(spacing: 4) {
-                    ForEach(AudioBitratePreference.allCases, id: \.self) { rate in
-                        UniversalPillGliderItem(
-                            item: rate,
-                            title: rate.shortName,
-                            icon: nil,
-                            isSelected: state.audioBitrate == rate,
-                            accentColor: state.accentColor,
-                            contrastTextColor: state.contrastTextColor
-                        ) {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.75)) {
-                                state.audioBitrate = rate
+                // Bitrate pills: expand the selected pill to show full "128 kbps" text while others stay compact.
+                GeometryReader { proxy in
+                    let rates = AudioBitratePreference.allCases
+                    let spacing: CGFloat = 4
+                    let available = max(0, proxy.size.width - spacing * CGFloat(rates.count - 1))
+                    let selectedWidth = max(68, available / CGFloat(rates.count) * 1.95)
+                    let otherWidth = max(24, (available - selectedWidth) / CGFloat(max(1, rates.count - 1)))
+
+                    HStack(spacing: spacing) {
+                        ForEach(rates, id: \.self) { rate in
+                            let isSelected = state.audioBitrate == rate
+                            UniversalPillGliderItem(
+                                item: rate,
+                                title: isSelected ? rate.shortName : "\(rate.bitrateInBps / 1000)",
+                                icon: nil,
+                                isSelected: isSelected,
+                                accentColor: state.accentColor,
+                                contrastTextColor: state.contrastTextColor
+                            ) {
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.75)) {
+                                    state.audioBitrate = rate
+                                }
                             }
+                            .frame(width: isSelected ? selectedWidth : otherWidth)
+                            .accessibilityLabel(rate.displayName)
                         }
                     }
+                    .modifier(SelectedPillDragGesture(
+                        options: rates,
+                        selected: state.audioBitrate
+                    ) { rate in
+                        state.audioBitrate = rate
+                    })
                 }
-                .modifier(SelectedPillDragGesture(
-                    options: AudioBitratePreference.allCases,
-                    selected: state.audioBitrate
-                ) { rate in
-                    state.audioBitrate = rate
-                })
+                .frame(height: 26)
             }
             .drawerSection()
-            .targetSizeLocked(state: state, what: String(localized: "bitrate"))
         }
     }
     
     // MARK: - PDF Settings
     private var pdfSettingsCard: some View {
-        VStack(spacing: 8) {
-            targetSizeAutomationCard(for: .pdf)
-            
+        VStack(spacing: 2) {
             // DPI / Resolution Preset Card
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
@@ -2209,28 +2218,40 @@ public struct QuickPopoverView: View {
                         .foregroundColor(state.accentColor)
                 }
                 
-                HStack(spacing: 5) {
-                    ForEach(PDFDPIOption.allCases, id: \.self) { dpi in
-                        UniversalPillGliderItem(
-                            item: dpi,
-                            title: dpi.displayName,
-                            icon: nil,
-                            isSelected: state.pdfDPI == dpi,
-                            accentColor: state.accentColor,
-                            contrastTextColor: state.contrastTextColor
-                        ) {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.75)) {
-                                state.pdfDPI = dpi
+                GeometryReader { proxy in
+                    let options = PDFDPIOption.allCases
+                    let spacing: CGFloat = 5
+                    let available = max(0, proxy.size.width - spacing * CGFloat(options.count - 1))
+                    let selectedWidth = max(120, available / CGFloat(options.count) * 1.65)
+                    let otherWidth = max(44, (available - selectedWidth) / CGFloat(max(1, options.count - 1)))
+
+                    HStack(spacing: spacing) {
+                        ForEach(options, id: \.self) { dpi in
+                            let isSelected = state.pdfDPI == dpi
+                            UniversalPillGliderItem(
+                                item: dpi,
+                                title: isSelected ? dpi.displayName : "\(Int(dpi.dpiValue)) DPI",
+                                icon: nil,
+                                isSelected: isSelected,
+                                accentColor: state.accentColor,
+                                contrastTextColor: state.contrastTextColor
+                            ) {
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.75)) {
+                                    state.pdfDPI = dpi
+                                }
                             }
+                            .frame(width: isSelected ? selectedWidth : otherWidth)
+                            .accessibilityLabel(dpi.displayName)
                         }
                     }
+                    .modifier(SelectedPillDragGesture(
+                        options: options,
+                        selected: state.pdfDPI
+                    ) { dpi in
+                        state.pdfDPI = dpi
+                    })
                 }
-                .modifier(SelectedPillDragGesture(
-                    options: PDFDPIOption.allCases,
-                    selected: state.pdfDPI
-                ) { dpi in
-                    state.pdfDPI = dpi
-                })
+                .frame(height: 26)
 
                 Text("Pages are re-rendered as images; text won't be selectable.")
                     .font(.system(size: 10.5, design: .rounded))
@@ -2256,32 +2277,6 @@ public struct QuickPopoverView: View {
                     step: 0.05,
                     accentColor: state.accentColor
                 )
-                
-                // Quick preset pills
-                let qualities = [0.50, 0.70, 0.85]
-                HStack(spacing: 5) {
-                    ForEach(qualities, id: \.self) { quality in
-                        let title = quality == 0.50 ? "50% Compact" : (quality == 0.70 ? "70% Balanced" : "85% High")
-                        UniversalPillGliderItem(
-                            item: quality,
-                            title: title,
-                            icon: nil,
-                            isSelected: abs(state.pdfImageQuality - quality) < 0.01,
-                            accentColor: state.accentColor,
-                            contrastTextColor: state.contrastTextColor
-                        ) {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.75)) {
-                                state.pdfImageQuality = quality
-                            }
-                        }
-                    }
-                }
-                .modifier(SelectedPillDragGesture(
-                    options: qualities,
-                    selected: qualities.first { abs(state.pdfImageQuality - $0) < 0.01 }
-                ) { quality in
-                    state.pdfImageQuality = quality
-                })
             }
             .drawerSection()
             
@@ -2405,98 +2400,284 @@ public struct QuickPopoverView: View {
         }
     }
 
+    private var settingsCategoryBar: some View {
+        HStack(spacing: 2) {
+            ForEach(SettingsCategory.allCases, id: \.self) { category in
+                let isSelected = selectedSettingsCategory == category
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        selectedSettingsCategory = category
+                    }
+                } label: {
+                    Text(category.displayName)
+                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium, design: .rounded))
+                        .frame(maxWidth: .infinity, minHeight: 26)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(LiquidPillPressStyle())
+                .liquidPillOption(category)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .modifier(SelectedPillDragGesture(options: SettingsCategory.allCases, selected: selectedSettingsCategory, style: .tab) { category in
+            selectedSettingsCategory = category
+        })
+        .padding(2)
+        .background(
+            Capsule()
+                .surfaceFill(Color.black.opacity(colorScheme == .dark ? 0.34 : 0.24))
+                .overlay(Capsule().strokeBorder(Color.surfaceWhite(0.08, for: colorScheme), lineWidth: 0.5))
+        )
+        .clipShape(Capsule())
+    }
+
     private var generalSettingsCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            settingsGroupCard("Saving", icon: "folder", summary: saveDestinationSummary) {
-                HStack(spacing: 8) {
-                    Text("Save to")
-                        .font(.system(size: 11, design: .rounded))
-                    Spacer(minLength: 8)
-                    Text(state.customOutputFolder ?? String(localized: "Next to original"))
-                        .font(.system(size: 10.5, design: .rounded))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Button(state.customOutputFolder == nil ? "Choose…" : "Change…") {
-                        chooseOutputFolder()
-                    }
-                    .controlSize(.small)
-                    if state.customOutputFolder != nil {
-                        Button("Clear") { state.customOutputFolder = nil }
-                            .controlSize(.small)
-                    }
-                }
+        VStack(alignment: .leading, spacing: 12) {
+            settingsCategoryBar
 
-                settingsDivider()
-
-                HStack {
-                    Text("File suffix")
-                        .font(.system(size: 11, design: .rounded))
-                    Spacer()
-                    TextField("_min", text: $state.outputSuffix)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 80)
-                }
-
-                settingsDivider()
-
-                settingsToggleRow("Subfolder", isOn: $state.exportToSubfolder)
-
-                if state.exportToSubfolder {
-                    settingsDivider()
-                    HStack(spacing: 6) {
-                        Text("Subfolder name")
+            switch selectedSettingsCategory {
+            case .general:
+                settingsGroupCard("Saving", icon: "folder", summary: saveDestinationSummary) {
+                    HStack(spacing: 8) {
+                        Text("Save to")
+                            .font(.system(size: 11.5, design: .rounded))
+                        Spacer(minLength: 8)
+                        Text(state.customOutputFolder ?? String(localized: "Next to original"))
                             .font(.system(size: 10.5, design: .rounded))
                             .foregroundColor(.secondary)
-                        Spacer()
-                        TextField("Squeezed", text: $state.subfolderName)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 110)
-                            .font(.system(size: 10.5, design: .rounded))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Button(state.customOutputFolder == nil ? "Choose…" : "Change…") {
+                            chooseOutputFolder()
+                        }
+                        .controlSize(.small)
+                        if state.customOutputFolder != nil {
+                            Button("Clear") { state.customOutputFolder = nil }
+                                .controlSize(.small)
+                        }
                     }
-                    .transition(.opacity)
+
+                    settingsDivider()
+
+                    HStack {
+                        Text("File suffix")
+                            .font(.system(size: 11.5, design: .rounded))
+                        Spacer()
+                        TextField("_min", text: $state.outputSuffix)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 84)
+                    }
+
+                    settingsDivider()
+
+                    settingsToggleRow("Subfolder", isOn: $state.exportToSubfolder)
+
+                    if state.exportToSubfolder {
+                        settingsDivider()
+                        HStack(spacing: 6) {
+                            Text("Subfolder name")
+                                .font(.system(size: 11, design: .rounded))
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            TextField("Squeezed", text: $state.subfolderName)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 110)
+                                .font(.system(size: 11, design: .rounded))
+                        }
+                        .padding(.leading, 8)
+                        .transition(.opacity)
+                    }
+
+                    settingsDivider()
+                    settingsToggleRow("Remove metadata", isOn: $state.stripMetadata, detail: "Applies to images. Location data is always removed.")
                 }
 
-                settingsDivider()
-                settingsToggleRow("Remove metadata", isOn: $state.stripMetadata, detail: "Applies to images. Location data is always removed.")
-            }
-            settingsGroupCard("Add files", icon: "square.and.arrow.down") {
-                settingsToggleRow("DropBall", isOn: $state.floatingBallEnabled, detail: "Floating drop target that snaps to a screen edge")
-                settingsDivider()
-                settingsToggleRow("Shake to summon", isOn: $state.shakeToSummonEnabled, detail: "Shake a file while dragging to bring the ball to your cursor")
-                settingsDivider()
-                settingsToggleRow("Finder action", isOn: $state.finderServiceEnabled, badge: "BETA")
-                settingsDivider()
-                VStack(alignment: .leading, spacing: 8) {
-                    settingsToggleRow("Watch folder", isOn: $state.isWatchFolderEnabled, detail: "Compresses new files added to this folder")
-
-                    if state.isWatchFolderEnabled {
+                settingsGroupCard("Add files", icon: "square.and.arrow.down") {
+                    settingsToggleRow("DropBall", isOn: $state.floatingBallEnabled, detail: "Floating drop target that snaps to a screen edge")
+                    if state.floatingBallEnabled {
                         settingsDivider()
-                        HStack(spacing: 8) {
-                            Text(state.watchFolderPath ?? String(localized: "No folder selected"))
-                                .font(.system(size: 10.5, design: .rounded))
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer(minLength: 8)
-                            Button(state.watchFolderPath == nil ? "Choose…" : "Change…") {
-                                selectWatchFolder()
+                        settingsToggleRow("Shake to summon", isOn: $state.shakeToSummonEnabled, detail: "Shake a file while dragging to bring the ball to your cursor")
+                            .padding(.leading, 8)
+                            .transition(.opacity)
+                    }
+                    settingsDivider()
+                    settingsToggleRow("Finder action", isOn: $state.finderServiceEnabled, badge: "BETA")
+                    settingsDivider()
+                    VStack(alignment: .leading, spacing: 8) {
+                        settingsToggleRow("Watch folder", isOn: $state.isWatchFolderEnabled, detail: "Compresses new files added to this folder")
+
+                        if state.isWatchFolderEnabled {
+                            settingsDivider()
+                            HStack(spacing: 8) {
+                                Text(state.watchFolderPath ?? String(localized: "No folder selected"))
+                                    .font(.system(size: 10.5, design: .rounded))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 8)
+                                Button(state.watchFolderPath == nil ? "Choose…" : "Change…") {
+                                    selectWatchFolder()
+                                }
+                                .controlSize(.small)
                             }
-                            .controlSize(.small)
+                            .padding(.leading, 8)
+                            .transition(.opacity)
+                        }
+                    }
+                    .onChange(of: state.isWatchFolderEnabled) { _, enabled in
+                        if enabled, let path = state.watchFolderPath {
+                            FolderWatchService.shared.startMonitoring(path: path)
+                        } else {
+                            FolderWatchService.shared.stopMonitoring()
+                        }
+                    }
+                }
+                .animation(.easeInOut(duration: 0.18), value: state.floatingBallEnabled)
+
+                settingsGroupCard("Sound", icon: "speaker.wave.3.fill", summary: state.soundEnabled ? state.soundTheme.displayName : String(localized: "Off")) {
+                    settingsToggleRow("Completion sound", isOn: $state.soundEnabled)
+
+                    if state.soundEnabled {
+                        VStack(alignment: .leading, spacing: 8) {
+                            settingsDivider()
+                            HStack(spacing: 8) {
+                                Text("Tone")
+                                    .font(.system(size: 11.5, design: .rounded))
+                                    .foregroundColor(.secondary)
+                                Spacer(minLength: 8)
+                                Picker("Sound", selection: Binding(
+                                    get: { state.soundTheme },
+                                    set: { sound in
+                                        state.soundTheme = sound
+                                        NSSound(named: sound.systemSoundName)?.play()
+                                    }
+                                )) {
+                                    ForEach(SoundEffectTheme.allCases, id: \.self) { sound in
+                                        Text(sound.displayName).tag(sound)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .labelsHidden()
+                                .fixedSize()
+                                .accessibilityLabel("Sound")
+                                Button {
+                                    NSSound(named: state.soundTheme.systemSoundName)?.play()
+                                } label: {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Preview sound")
+                                .accessibilityLabel("Preview sound")
+                            }
+                            .padding(.leading, 8)
                         }
                         .transition(.opacity)
                     }
                 }
-                .onChange(of: state.isWatchFolderEnabled) { _, enabled in
-                    if enabled, let path = state.watchFolderPath {
-                        FolderWatchService.shared.startMonitoring(path: path)
-                    } else {
-                        FolderWatchService.shared.stopMonitoring()
+                .animation(.easeInOut(duration: 0.18), value: state.soundEnabled)
+
+            case .appearance:
+                appearanceSettingsGroup
+
+            case .system:
+                settingsGroupCard("Updates", icon: "arrow.triangle.2.circlepath") {
+                    settingsToggleRow(
+                        "Check for updates automatically",
+                        isOn: $updates.automatic,
+                        detail: "Checks GitHub for new versions. Your files are never uploaded."
+                    )
+                    settingsDivider()
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("SqueezeBar \(UpdateChecker.appVersion)")
+                                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                                .foregroundColor(.primary)
+                            if updates.checking {
+                                Text("Checking for updates…")
+                                    .font(.system(size: 10.5, design: .rounded))
+                                    .foregroundColor(.secondary)
+                            } else if let feedback = updates.feedback {
+                                Text(feedback)
+                                    .font(.system(size: 10.5, design: .rounded))
+                                    .foregroundColor(.secondary)
+                            } else {
+                                Text("Check GitHub Releases for a newer macOS build")
+                                    .font(.system(size: 10.5, design: .rounded))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        Spacer(minLength: 8)
+                        Button {
+                            Task { await updates.check(manual: true) }
+                        } label: {
+                            Text(updates.checking ? "Checking…" : "Check Now")
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                .foregroundColor(state.accentColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4.5)
+                                .background(Capsule().fill(state.accentColor.opacity(0.15)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(updates.checking)
                     }
                 }
-            }
 
-            settingsGroupCard("Appearance", icon: "paintbrush", summary: String(localized: "Scale, glass, accent color")) {
+                settingsGroupCard("System", icon: "gearshape") {
+                    settingsToggleRow("Launch at login", isOn: $state.launchAtLogin, action: {
+                        state.setLaunchAtLogin(enabled: !state.launchAtLogin)
+                    })
+                    settingsDivider()
+                    Button {
+                        WelcomeWindowController.shared.show()
+                    } label: {
+                        HStack(alignment: .center) {
+                            Text("Welcome & file access")
+                                .font(.system(size: 11.5, design: .rounded))
+                                .foregroundColor(.primary)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 10, design: .rounded))
+                                .foregroundColor(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    settingsDivider()
+                    Button {
+                        NSWorkspace.shared.open(UpdateChecker.bugReportURL())
+                    } label: {
+                        HStack(alignment: .center) {
+                            Text("Report a Bug")
+                                .font(.system(size: 11.5, design: .rounded))
+                                .foregroundColor(.primary)
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 10, design: .rounded))
+                                .foregroundColor(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    settingsDivider()
+                    Button("Reset statistics…", role: .destructive) {
+                        showResetStatsConfirmation = true
+                    }
+                    .font(.system(size: 11.5, design: .rounded))
+                    .foregroundColor(.red.opacity(0.85))
+                    .buttonStyle(.plain)
+                }
+                .confirmationDialog("Reset all compression stats?", isPresented: $showResetStatsConfirmation, titleVisibility: .visible) {
+                    Button("Reset stats", role: .destructive) { state.resetAllStats() }
+                    Button("Cancel", role: .cancel) {}
+                }
+            }
+        }
+    }
+
+    private var appearanceSettingsGroup: some View {
+        settingsGroupCard("Appearance", icon: "paintbrush", summary: String(localized: "Scale, glass, accent color")) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                     Text("Accent color")
@@ -2753,94 +2934,7 @@ public struct QuickPopoverView: View {
                         .frame(width: 34, alignment: .trailing)
                 }
             }
-            settingsGroupCard("Sound", icon: "speaker.wave.3.fill", summary: state.soundEnabled ? state.soundTheme.displayName : String(localized: "Off")) {
-                settingsToggleRow("Completion sound", isOn: $state.soundEnabled)
-
-                if state.soundEnabled {
-                    VStack(alignment: .leading, spacing: 8) {
-                        settingsDivider()
-                        HStack(spacing: 8) {
-                            Text("Sound")
-                            Spacer(minLength: 8)
-                            Picker("Sound", selection: Binding(
-                                get: { state.soundTheme },
-                                set: { sound in
-                                    state.soundTheme = sound
-                                    NSSound(named: sound.systemSoundName)?.play()
-                                }
-                            )) {
-                                ForEach(SoundEffectTheme.allCases, id: \.self) { sound in
-                                    Text(sound.displayName).tag(sound)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                            .labelsHidden()
-                            .fixedSize()
-                            .accessibilityLabel("Sound")
-                            Button {
-                                NSSound(named: state.soundTheme.systemSoundName)?.play()
-                            } label: {
-                                Image(systemName: "play.fill")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.secondary)
-                            }
-                            .buttonStyle(.borderless)
-                            .help("Preview sound")
-                            .accessibilityLabel("Preview sound")
-                        }
-                        .font(.system(size: 11, design: .rounded))
-                    }
-                    .transition(.opacity)
-                }
-            }
-            .animation(.easeInOut(duration: 0.18), value: state.soundEnabled)
-
-            settingsGroupCard("System", icon: "gearshape") {
-                settingsToggleRow("Check for updates automatically", isOn: $updates.automatic)
-                Text("Checks GitHub for new versions. Your files are never uploaded.")
-                    .font(.system(size: 10, design: .rounded))
-                    .foregroundColor(.secondary)
-                Button("Check for Updates") { Task { await updates.check(manual: true) } }
-                    .disabled(updates.checking)
-                if updates.checking { Text("Checking for updates…") }
-                if let feedback = updates.feedback { Text(feedback).font(.caption) }
-                Button("Report a Bug") { NSWorkspace.shared.open(UpdateChecker.bugReportURL()) }
-                settingsDivider()
-
-                settingsToggleRow("Launch at login", isOn: $state.launchAtLogin, action: {
-                    state.setLaunchAtLogin(enabled: !state.launchAtLogin)
-                })
-                settingsDivider()
-                Button {
-                    WelcomeWindowController.shared.show()
-                } label: {
-                    HStack(alignment: .center) {
-                        Text("Welcome & file access")
-                            .font(.system(size: 11, design: .rounded))
-                            .foregroundColor(.primary)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, design: .rounded))
-                            .foregroundColor(.secondary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                settingsDivider()
-                Button("Reset statistics…", role: .destructive) {
-                    showResetStatsConfirmation = true
-                }
-                .font(.system(size: 11, design: .rounded))
-                .foregroundColor(.red.opacity(0.85))
-                .buttonStyle(.plain)
-            }
-            .confirmationDialog("Reset all compression stats?", isPresented: $showResetStatsConfirmation, titleVisibility: .visible) {
-                Button("Reset stats", role: .destructive) { state.resetAllStats() }
-                Button("Cancel", role: .cancel) {}
-            }
-
         }
-    }
 
     private func selectWatchFolder() {
         let panel = NSOpenPanel()
@@ -2926,7 +3020,7 @@ private struct TargetSizeLockModifier: ViewModifier {
                 .disabled(isLocked)
                 .opacity(isLocked ? 0.4 : 1)
             if isLocked {
-                Label("Automatic at \(limitLabel). Choose Manual to adjust \(what).", systemImage: "lock.fill")
+                Label("Automatic at \(limitLabel). Choose Off to adjust \(what).", systemImage: "lock.fill")
                     .font(.system(size: 10.5, design: .rounded))
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 4)
