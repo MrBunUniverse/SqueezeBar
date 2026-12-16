@@ -2719,7 +2719,7 @@ public struct QuickPopoverView: View {
     // MARK: - Footer
     private var footerView: some View {
         HStack {
-            Text("SqueezeBar v1.2.6")
+            Text("SqueezeBar v2.0.0")
                 .font(.system(size: 10.5, design: .rounded))
                 .foregroundColor(.secondary)
             

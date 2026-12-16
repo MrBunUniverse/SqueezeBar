@@ -215,7 +215,7 @@
 
         <!-- Footer -->
         <Grid Grid.Row="6" Margin="18,8">
-            <TextBlock x:Name="FooterVersion" Text="SqueezeBar v1.2.6" FontSize="10.5" Foreground="{StaticResource Secondary}" VerticalAlignment="Center" />
+            <TextBlock x:Name="FooterVersion" Text="SqueezeBar v2.0.0" FontSize="10.5" Foreground="{StaticResource Secondary}" VerticalAlignment="Center" />
             <Button x:Name="QuitButton" Style="{StaticResource Plain}" Click="OnQuit" AutomationProperties.Name="Quit" HorizontalAlignment="Right" Padding="6,2" CornerRadius="6">
                 <TextBlock Text="Quit" FontSize="10.5" FontWeight="Medium" Foreground="{StaticResource Secondary}" />
             </Button>

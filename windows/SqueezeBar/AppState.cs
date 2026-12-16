@@ -88,7 +88,7 @@ sealed class AppState
     {
         var raw = typeof(AppState).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
             ?? typeof(AppState).Assembly.GetName().Version?.ToString(3)
-            ?? "1.2.6";
+            ?? "2.0.0";
         int plus = raw.IndexOf('+');
         return plus > 0 ? raw[..plus] : raw;
     }
