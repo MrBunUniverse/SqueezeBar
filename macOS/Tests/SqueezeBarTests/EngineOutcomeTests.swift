@@ -7,14 +7,27 @@ import UniformTypeIdentifiers
 @MainActor
 final class EngineOutcomeTests: XCTestCase {
     private var dir: URL!
+    private var savedResults: [CompressionResult] = []
+    private var savedFailures: [FailedJob] = []
+    private var savedHistoryData: Data?
 
     override func setUpWithError() throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("sb-engine-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        savedResults = AppState.shared.recentResults
+        savedFailures = AppState.shared.failedJobs
+        savedHistoryData = UserDefaults.standard.data(forKey: "squeezebar.historyList")
     }
 
     override func tearDownWithError() throws {
         try? FileManager.default.removeItem(at: dir)
+        AppState.shared.recentResults = savedResults
+        AppState.shared.failedJobs = savedFailures
+        if let savedHistoryData {
+            UserDefaults.standard.set(savedHistoryData, forKey: "squeezebar.historyList")
+        } else {
+            UserDefaults.standard.removeObject(forKey: "squeezebar.historyList")
+        }
     }
 
     private func contents() throws -> [String] {
@@ -38,7 +51,7 @@ final class EngineOutcomeTests: XCTestCase {
         let resultsBefore = AppState.shared.recentResults.count
         await MediaCompressionEngine.shared.processDroppedURLs([src])
         XCTAssertEqual(try contents(), ["noise.jpg"], "no bigger copy and no partial file left behind")
-        XCTAssertEqual(AppState.shared.recentResults.count, resultsBefore + 1)
+        XCTAssertEqual(AppState.shared.recentResults.count, min(resultsBefore + 1, 50))
         XCTAssertEqual(AppState.shared.recentResults.first?.skipped, true)
         XCTAssertEqual(AppState.shared.recentResults.first?.outputURL, src)
         XCTAssertFalse(AppState.shared.failedJobs.contains { $0.fileName == "noise.jpg" }, "not reported as a failure")

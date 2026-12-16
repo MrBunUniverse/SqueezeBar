@@ -137,7 +137,7 @@ public struct QueueItemSettingsSheet: View {
         .frame(width: 320, height: 380)
         .background(
             RoundedRectangle(cornerRadius: 12)
-                .surfaceFill(Color(white: 0.12).opacity(0.98))
+                .fill(Color(nsColor: .windowBackgroundColor))
         )
         .font(.system(.body, design: .rounded))
     }
@@ -150,14 +150,9 @@ public struct QueueItemSettingsSheet: View {
                 .foregroundColor(.primary)
             
             Picker("", selection: $item.customImageFormat) {
-                Text("Preserve Original").tag(ImageFormatPolicy.preserveOriginal)
-                if ImageFormatPolicy.available.contains(.webpModern) {
-                    Text("Modern WebP").tag(ImageFormatPolicy.webpModern)
+                ForEach(ImageFormatPolicy.available, id: \.self) { policy in
+                    Text(policy.displayName).tag(policy)
                 }
-                Text("Modern HEIC").tag(ImageFormatPolicy.heicModern)
-                Text("Modern AVIF").tag(ImageFormatPolicy.avifModern)
-                Text("PNG").tag(ImageFormatPolicy.pngLossless)
-                Text("Web JPEG").tag(ImageFormatPolicy.jpegStandard)
             }
             .pickerStyle(.menu)
         }
@@ -233,14 +228,6 @@ public struct QueueItemSettingsSheet: View {
             isSelected: abs(item.customResolutionScale - value) < 0.01,
             accentColor: state.accentColor, contrastTextColor: state.contrastTextColor) {
                 item.customResolutionScale = value
-            }
-    }
-    
-    private func targetSizeButton(title: String, mode: TargetSizeMode) -> some View {
-        UniversalPillGliderItem(item: mode, title: title, icon: nil,
-            isSelected: item.customTargetSizeMode == mode,
-            accentColor: state.accentColor, contrastTextColor: state.contrastTextColor) {
-                item.customTargetSizeMode = mode
             }
     }
     
