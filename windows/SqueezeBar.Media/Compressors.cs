@@ -38,7 +38,7 @@ public static class Compressors
         _ => null,
     };
 
-    static bool _heifWorks;
+    static volatile bool _heifWorks;
 
     /// <summary>
     /// Windows lists a HEIF encoder even when the HEVC encoder behind it is missing, so try it once.
@@ -61,18 +61,90 @@ public static class Compressors
     public static bool CanEncodeImage(string ext) =>
         ext is "webp" or "avif" ? Ffmpeg.IsAvailable : EncoderFor(ext) is Guid id && (id != BitmapEncoder.HeifEncoderId || _heifWorks);
 
+    /// <summary>Human-readable dimensions or duration for History rows and the Before/After Inspector.</summary>
+    public static async Task<string?> ProbeDimensionsAsync(string path, MediaType type)
+    {
+        try
+        {
+            switch (type)
+            {
+                case MediaType.Image:
+                    try
+                    {
+                        using var stream = File.OpenRead(path).AsRandomAccessStream();
+                        var decoder = await BitmapDecoder.CreateAsync(stream);
+                        return $"{decoder.OrientedPixelWidth} × {decoder.OrientedPixelHeight}";
+                    }
+                    catch when (Ffmpeg.IsAvailable)
+                    {
+                        var info = await Ffmpeg.ProbeAsync(path, CancellationToken.None);
+                        return info.Width > 0 && info.Height > 0 ? $"{info.Width} × {info.Height}" : null;
+                    }
+                case MediaType.Video:
+                    try
+                    {
+                        var file = await StorageFile.GetFileFromPathAsync(path);
+                        var props = await file.Properties.GetVideoPropertiesAsync();
+                        if (props.Width > 0 && props.Height > 0)
+                        {
+                            bool swap = props.Orientation is Windows.Storage.FileProperties.VideoOrientation.Rotate90 or Windows.Storage.FileProperties.VideoOrientation.Rotate270;
+                            uint w = swap ? props.Height : props.Width;
+                            uint h = swap ? props.Width : props.Height;
+                            return $"{w} × {h}";
+                        }
+                    }
+                    catch { }
+                    if (Ffmpeg.IsAvailable)
+                    {
+                        var info = await Ffmpeg.ProbeAsync(path, CancellationToken.None);
+                        if (info.Width > 0 && info.Height > 0)
+                            return info.Fps > 0 ? $"{info.Width} × {info.Height} · {info.Fps:0.#} fps" : $"{info.Width} × {info.Height}";
+                    }
+                    return null;
+                case MediaType.Audio:
+                    try
+                    {
+                        var file = await StorageFile.GetFileFromPathAsync(path);
+                        var props = await file.Properties.GetMusicPropertiesAsync();
+                        if (props.Duration > TimeSpan.Zero)
+                            return $"{(int)props.Duration.TotalMinutes}:{props.Duration.Seconds:D2}";
+                    }
+                    catch { }
+                    if (Ffmpeg.IsAvailable)
+                    {
+                        var info = await Ffmpeg.ProbeAsync(path, CancellationToken.None);
+                        if (info.Duration > 0)
+                        {
+                            var ts = TimeSpan.FromSeconds(info.Duration);
+                            return $"{(int)ts.TotalMinutes}:{ts.Seconds:D2}";
+                        }
+                    }
+                    return null;
+                case MediaType.Pdf:
+                    {
+                        var file = await StorageFile.GetFileFromPathAsync(path);
+                        var doc = await PdfDocument.LoadFromFileAsync(file);
+                        return doc.PageCount == 1 ? "1 page" : $"{doc.PageCount} pages";
+                    }
+                default:
+                    return null;
+            }
+        }
+        catch { return null; }
+    }
+
     public static async Task CompressImageAsync(string source, string destination, CompressionConfiguration config, JobControl control, IProgress<double> progress)
     {
         RefuseSameFile(source, destination);
+        control.Token.ThrowIfCancellationRequested();
         try { await EncodeImageAsync(source, source, destination, config, control, progress); }
-        catch (Exception) when (!control.IsCancelled && Ffmpeg.IsAvailable)
+        catch (Exception e) when (!control.IsCancelled && Ffmpeg.IsAvailable && e is not (NotSupportedException or UnauthorizedAccessException or OperationCanceledException))
         {
             // Windows couldn't read it (HEIC without the HEVC extension, unusual formats): let FFmpeg turn it into a PNG first.
-            // ponytail: relies on FFmpeg applying the EXIF orientation of such files; verify with rotated HEIC samples.
             var decoded = TempFile(".png");
             try
             {
-                await Ffmpeg.RunAsync(["-i", source, "-frames:v", "1", decoded], 0, control, null);
+                await Ffmpeg.RunAsync(["-i", source, "-frames:v", "1", decoded], 0, control, null!);
                 await EncodeImageAsync(decoded, source, destination, config, control, progress);
             }
             finally { TryDelete(decoded); }
@@ -113,8 +185,9 @@ public static class Compressors
         control.Token.ThrowIfCancellationRequested();
         progress.Report(0.50);
 
-        if (plan.JpegInsidePng) encoderId = BitmapEncoder.JpegEncoderId;
-        // ponytail: AVIF is written without transparency; add an alpha plane if transparent AVIFs matter.
+        // Preserve PNG transparency even at low quality (e.g. Compact profile); only use JPEG-inside-PNG for opaque PNGs.
+        bool useJpegInsidePng = plan.JpegInsidePng && !HasTransparency(pixels);
+        if (useJpegInsidePng) encoderId = BitmapEncoder.JpegEncoderId;
         bool opaque = ext == "avif" || encoderId == BitmapEncoder.JpegEncoderId || encoderId == BitmapEncoder.HeifEncoderId || encoderId == BitmapEncoder.BmpEncoderId;
         if (opaque) FlattenOntoWhite(pixels);
 
@@ -127,11 +200,11 @@ public static class Compressors
         try
         {
             using (var file = new FileStream(wicTarget, FileMode.Create, FileAccess.ReadWrite))
+            using (var ras = file.AsRandomAccessStream())
             {
-                var encoder = await BitmapEncoder.CreateAsync(encoderId, file.AsRandomAccessStream(), options);
+                var encoder = await BitmapEncoder.CreateAsync(encoderId, ras, options);
                 encoder.SetPixelData(BitmapPixelFormat.Bgra8, opaque ? BitmapAlphaMode.Ignore : BitmapAlphaMode.Premultiplied,
                     (uint)width, (uint)height, decoder.DpiX, decoder.DpiY, pixels);
-                // ponytail: tags are lost on the WebP/AVIF route (FFmpeg re-encodes the temp PNG); pass them with -metadata if needed.
                 if (!config.StripMetadata && !viaFfmpeg) await CopyMetadataAsync(decoder, encoder);
                 await encoder.FlushAsync();
             }
@@ -142,11 +215,18 @@ public static class Compressors
                     ? ["-c:v", "libwebp", "-quality", ((int)Math.Round(plan.Quality * 100)).ToString()]
                     // CRF 63 is worst, 0 lossless; this maps 100% -> 13 and 30% -> 48.
                     : ["-c:v", "libsvtav1", "-crf", ((int)Math.Round(63 - plan.Quality * 50)).ToString(), "-pix_fmt", "yuv420p", "-frames:v", "1"];
-                await Ffmpeg.RunAsync(["-i", wicTarget, .. codec, destination], 0, control, null);
+                await Ffmpeg.RunAsync(["-i", wicTarget, .. codec, destination], 0, control, null!);
             }
         }
         finally { if (viaFfmpeg) TryDelete(wicTarget); }
         progress.Report(1.0);
+    }
+
+    static bool HasTransparency(byte[] bgra)
+    {
+        for (int i = 3; i < bgra.Length; i += 4)
+            if (bgra[i] < 255) return true;
+        return false;
     }
 
     // Orientation is deliberately absent: rotation is already baked into the pixels.
@@ -200,6 +280,7 @@ public static class Compressors
     public static async Task CompressVideoAsync(string source, string destination, CompressionConfiguration config, JobControl control, IProgress<double> progress)
     {
         RefuseSameFile(source, destination);
+        control.Token.ThrowIfCancellationRequested();
         if (config.VideoCodec == VideoCodecPreference.Gif)
         {
             if (!Ffmpeg.IsAvailable) throw new NotSupportedException("GIF output needs the bundled FFmpeg, which is missing from this build.");
@@ -232,7 +313,8 @@ public static class Compressors
 
         MediaEncodingProfile Profile(bool hevc, bool safeAudio)
         {
-            var profile = hevc ? MediaEncodingProfile.CreateHevc(VideoEncodingQuality.HD1080p) : MediaEncodingProfile.CreateMp4(VideoEncodingQuality.HD1080p);
+            var preset = Math.Max(plan.Width, plan.Height) > 1920 ? VideoEncodingQuality.Uhd2160p : VideoEncodingQuality.HD1080p;
+            var profile = hevc ? MediaEncodingProfile.CreateHevc(preset) : MediaEncodingProfile.CreateMp4(preset);
             profile.Video.Width = (uint)plan.Width;
             profile.Video.Height = (uint)plan.Height;
             profile.Video.Bitrate = (uint)plan.VideoBitrate;
@@ -253,15 +335,43 @@ public static class Compressors
             return profile;
         }
 
-        // Windows picks the hardware encoder for whatever GPU is present. If that fails, fall back
-        // to software, then from HEVC to H.264, then to the encoder's default audio layout.
+        bool inputIsHevc = video.Subtype?.ToUpperInvariant() is "HEVC" or "HVC1" or "HEV1" or "HEVCES";
+        // MediaEncodingProfile.CreateFromFileAsync reports uncropped HEVC coded CTU dimensions (e.g. 320x184 for 320x180);
+        // route unaligned HEVC inputs to FFmpeg so the SPS crop window is respected.
+        bool hevcInputUncropped = inputIsHevc && (video.Width % 16 != 0 || video.Height % 16 != 0);
+
         bool wantHevc = config.VideoCodec == VideoCodecPreference.Hevc;
-        (bool Hevc, bool Hardware, bool SafeAudio)[] attempts =
-            [(true, true, false), (true, false, false), (false, true, false), (false, false, false), (false, false, true)];
+        bool hwAligned = wantHevc
+            ? plan.Width % 64 == 0 && plan.Height % 64 == 0
+            : plan.Width % 16 == 0 && plan.Height % 8 == 0;
+
+        if ((!hwAligned || hevcInputUncropped) && Ffmpeg.IsAvailable)
+            throw new InvalidOperationException("Unaligned video dimensions routed to FFmpeg for exact crop box.");
+
+        var attempts = new List<(bool Hevc, bool Hardware, bool SafeAudio)>();
+        if (wantHevc)
+        {
+            if (hwAligned) { attempts.Add((true, true, false)); attempts.Add((true, true, true)); }
+            attempts.Add((true, false, false));
+            attempts.Add((true, false, true));
+            if (!Ffmpeg.IsAvailable)
+            {
+                if (plan.Width % 16 == 0 && plan.Height % 16 == 0) attempts.Add((false, true, false));
+                attempts.Add((false, false, false));
+                attempts.Add((false, false, true));
+            }
+        }
+        else
+        {
+            if (hwAligned) { attempts.Add((false, true, false)); attempts.Add((false, true, true)); }
+            attempts.Add((false, false, false));
+            attempts.Add((false, false, true));
+        }
+
         try
         {
             await TranscodeAsync(input, destination, control, progress,
-                attempts.Where(a => wantHevc || !a.Hevc).Select(a => (Profile(a.Hevc, a.SafeAudio), a.Hardware)));
+                attempts.Select(a => (Profile(a.Hevc, a.SafeAudio), a.Hardware)));
         }
         catch (InvalidOperationException) when (video.Subtype?.ToUpperInvariant() is "HEVC" or "HVC1" or "HEV1" or "HEVCES")
         {
@@ -289,21 +399,23 @@ public static class Compressors
         if (plan.AudioBitrate > 0 && info.HasAudio)
             common.AddRange(["-map", "0:a:0", "-c:a", "aac", "-b:a", plan.AudioBitrate.ToString(), "-ac", plan.AudioChannels.ToString(), "-ar", plan.AudioSampleRate.ToString()]);
         else common.Add("-an");
+        if (config.StripMetadata) common.AddRange(["-map_metadata", "-1", "-map_chapters", "-1"]);
         if (hevc) common.AddRange(["-tag:v", "hvc1"]); // the tag Apple players expect
         common.AddRange(["-movflags", "+faststart", destination]);
 
-        // A hardware encoder through Media Foundation when the PC has one (fast), otherwise x264/x265 in
-        // software, which works on any machine and gives HandBrake-class results.
-        string[][] encoders =
-        [
-            ["-c:v", hevc ? "hevc_mf" : "h264_mf", "-hw_encoding", "1"],
-            ["-c:v", hevc ? "libx265" : "libx264", "-preset", "medium", "-pix_fmt", "yuv420p"],
-        ];
+        // Only use Media Foundation HW MFTs when dimensions are block-aligned; unaligned frames get padded
+        // without crop boxes by GPU MFTs (e.g. 160x90 -> 160x92, 180x320 -> 184x320), whereas x264/x265 preserve exact size.
+        bool hwAligned = hevc
+            ? plan.Width % 64 == 0 && plan.Height % 64 == 0
+            : plan.Width % 16 == 0 && plan.Height % 8 == 0;
+        var encoders = new List<string[]>();
+        if (hwAligned) encoders.Add(["-c:v", hevc ? "hevc_mf" : "h264_mf", "-hw_encoding", "1"]);
+        encoders.Add(["-c:v", hevc ? "libx265" : "libx264", "-preset", "medium", "-pix_fmt", "yuv420p"]);
         for (int i = 0; ; i++)
         {
             // Encoder options go after the input and before the output; "-i source" is the first two items.
             try { await Ffmpeg.RunAsync([.. common[..2], .. encoders[i], .. common[2..]], info.Duration, control, progress); return; }
-            catch (InvalidOperationException) when (i + 1 < encoders.Length && !control.IsCancelled) { }
+            catch (InvalidOperationException) when (i + 1 < encoders.Count && !control.IsCancelled) { }
         }
     }
 
@@ -319,7 +431,10 @@ public static class Compressors
         var invariant = System.Globalization.CultureInfo.InvariantCulture;
         // One pass: build a palette from the clip, then map every frame onto it.
         string filter = $"fps={fps.ToString("0.###", invariant)},scale={width}:{height}:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5";
-        await Ffmpeg.RunAsync(["-i", source, "-filter_complex", filter, "-loop", "0", destination], info.Duration, control, progress);
+        var args = new List<string> { "-i", source, "-filter_complex", filter, "-loop", "0" };
+        if (config.StripMetadata) args.AddRange(["-map_metadata", "-1"]);
+        args.Add(destination);
+        await Ffmpeg.RunAsync(args, info.Duration, control, progress);
     }
 
     // MARK: - Audio
@@ -327,6 +442,7 @@ public static class Compressors
     public static async Task CompressAudioAsync(string source, string destination, CompressionConfiguration config, JobControl control, IProgress<double> progress)
     {
         RefuseSameFile(source, destination);
+        control.Token.ThrowIfCancellationRequested();
         try { await NativeAudioAsync(source, destination, config, control, progress); }
         catch (Exception) when (!control.IsCancelled && Ffmpeg.IsAvailable)
         {
@@ -334,8 +450,10 @@ public static class Compressors
             var info = await Ffmpeg.ProbeAsync(source, control.Token);
             if (!info.HasAudio) throw new InvalidDataException("No audio track found.");
             var plan = AudioPlan.For(config, info.Duration);
-            await Ffmpeg.RunAsync(["-i", source, "-vn", "-c:a", "aac", "-b:a", plan.Bitrate.ToString(), "-ac", plan.Channels.ToString(), "-ar", plan.SampleRate.ToString(), destination],
-                info.Duration, control, progress);
+            var args = new List<string> { "-i", source, "-vn", "-c:a", "aac", "-b:a", plan.Bitrate.ToString(), "-ac", plan.Channels.ToString(), "-ar", plan.SampleRate.ToString() };
+            if (config.StripMetadata) args.AddRange(["-map_metadata", "-1"]);
+            args.Add(destination);
+            await Ffmpeg.RunAsync(args, info.Duration, control, progress);
         }
     }
 
@@ -343,7 +461,12 @@ public static class Compressors
     {
         var input = await StorageFile.GetFileFromPathAsync(source);
         double duration = (await input.Properties.GetMusicPropertiesAsync()).Duration.TotalSeconds;
+        if (duration <= 0 && config.EffectiveTargetSizeMB is not null)
+            throw new InvalidDataException("Audio duration unavailable for native target-size planning.");
         var plan = AudioPlan.For(config, duration);
+        // Windows MF AAC rejects <= 48 kbps / < 44.1 kHz (such as 8/16/32 kbps) or clamps them upward; route to FFmpeg when bundled.
+        if (Ffmpeg.IsAvailable && (plan.Bitrate <= 48_000 || plan.SampleRate < 44_100 || config.StripMetadata))
+            throw new InvalidOperationException("Routing low-bitrate or metadata-stripped audio to FFmpeg.");
 
         MediaEncodingProfile Profile(bool safe)
         {
@@ -369,7 +492,7 @@ public static class Compressors
             control.Token.ThrowIfCancellationRequested();
             var output = await folder.CreateFileAsync(Path.GetFileName(destination), CreationCollisionOption.ReplaceExisting);
             var transcoder = new MediaTranscoder { HardwareAccelerationEnabled = hardware, AlwaysReencode = true };
-            var prepared = await transcoder.PrepareFileTranscodeAsync(input, output, profile);
+            var prepared = await transcoder.PrepareFileTranscodeAsync(input, output, profile).AsTask(control.Token);
             if (!prepared.CanTranscode) { reason = prepared.FailureReason.ToString(); continue; }
             try
             {
@@ -393,7 +516,10 @@ public static class Compressors
     public static async Task CompressPdfAsync(string source, string destination, CompressionConfiguration config, JobControl control, IProgress<double> progress)
     {
         RefuseSameFile(source, destination);
-        var document = await PdfDocument.LoadFromFileAsync(await StorageFile.GetFileFromPathAsync(source));
+        const int MaxPdfRenderDimension = 4096;
+
+        using var srcStream = File.OpenRead(source).AsRandomAccessStream();
+        var document = await PdfDocument.LoadFromStreamAsync(srcStream).AsTask(control.Token);
         if (document.PageCount == 0) throw new InvalidDataException("The PDF has no pages.");
         var plan = PdfPlan.For(config, new FileInfo(source).Length, (int)document.PageCount);
 
@@ -411,12 +537,16 @@ public static class Compressors
         var pageObjects = new List<int>();
         for (uint index = 0; index < document.PageCount; index++)
         {
+            if (!control.Checkpoint()) throw new OperationCanceledException(control.Token);
             control.Token.ThrowIfCancellationRequested();
             using var page = document.GetPage(index);
-            // Page size is in 1/96 inch units.
-            int pixelWidth = Math.Max(1, (int)Math.Round(page.Size.Width / 96.0 * plan.Dpi));
-            int pixelHeight = Math.Max(1, (int)Math.Round(page.Size.Height / 96.0 * plan.Dpi));
-            var jpeg = await RenderPageAsync(page, pixelWidth, pixelHeight, plan.Quality, config.PdfGrayscale);
+            // Page size is in 1/96 inch units; cap rendered pixels so poster/CAD pages don't OOM.
+            double rawW = Math.Max(1.0, page.Size.Width / 96.0 * plan.Dpi);
+            double rawH = Math.Max(1.0, page.Size.Height / 96.0 * plan.Dpi);
+            double capScale = Math.Min(1.0, MaxPdfRenderDimension / Math.Max(rawW, rawH));
+            int reqWidth = Math.Max(1, (int)Math.Round(rawW * capScale));
+            int reqHeight = Math.Max(1, (int)Math.Round(rawH * capScale));
+            var (jpeg, actualWidth, actualHeight) = await RenderPageAsync(page, reqWidth, reqHeight, plan.Quality, config.PdfGrayscale, control.Token);
 
             var invariant = System.Globalization.CultureInfo.InvariantCulture;
             string pointWidth = (page.Size.Width * 0.75).ToString("0.###", invariant), pointHeight = (page.Size.Height * 0.75).ToString("0.###", invariant);
@@ -429,14 +559,13 @@ public static class Compressors
             BeginObject(contentNumber);
             Write($"<< /Length {content.Length} >>\nstream\n{content}\nendstream\nendobj\n");
             BeginObject(imageNumber);
-            Write($"<< /Type /XObject /Subtype /Image /Width {pixelWidth} /Height {pixelHeight} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {jpeg.Length} >>\nstream\n");
+            Write($"<< /Type /XObject /Subtype /Image /Width {actualWidth} /Height {actualHeight} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {jpeg.Length} >>\nstream\n");
             file.Write(jpeg);
             Write("\nendstream\nendobj\n");
 
             progress.Report((index + 1.0) / document.PageCount);
         }
 
-        // ponytail: source metadata is never copied (Windows.Data.Pdf doesn't expose it), so pdfStripMetadata=false has no effect.
         int infoNumber = 3 + pageObjects.Count * 3;
         BeginObject(infoNumber);
         Write("<< /Producer (SqueezeBar PDF Optimizer) >>\nendobj\n");
@@ -451,34 +580,39 @@ public static class Compressors
         Write($"trailer\n<< /Size {offsets.Count + 1} /Root 1 0 R /Info {infoNumber} 0 R >>\nstartxref\n{xref}\n%%EOF\n");
     }
 
-    static async Task<byte[]> RenderPageAsync(PdfPage page, int width, int height, double quality, bool grayscale)
+    static async Task<(byte[] Jpeg, uint Width, uint Height)> RenderPageAsync(PdfPage page, int width, int height, double quality, bool grayscale, CancellationToken cancel)
     {
-        using var rendered = new InMemoryRandomAccessStream();
-        await page.RenderToStreamAsync(rendered, new PdfPageRenderOptions
+        byte[] pixels;
+        uint actualWidth, actualHeight;
+        using (var rendered = new InMemoryRandomAccessStream())
         {
-            DestinationWidth = (uint)width,
-            DestinationHeight = (uint)height,
-            BackgroundColor = Windows.UI.Color.FromArgb(255, 255, 255, 255),
-        });
-        var decoder = await BitmapDecoder.CreateAsync(rendered);
-        var pixels = (await decoder.GetPixelDataAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Ignore, new BitmapTransform(),
-            ExifOrientationMode.IgnoreExifOrientation, ColorManagementMode.DoNotColorManage)).DetachPixelData();
-        // WIC's WinRT surface won't take 8-bit grey input, so grey pages are stored as RGB with equal
-        // channels; JPEG keeps almost no chroma for those, so the size cost is small.
+            await page.RenderToStreamAsync(rendered, new PdfPageRenderOptions
+            {
+                DestinationWidth = (uint)width,
+                DestinationHeight = (uint)height,
+                BackgroundColor = Windows.UI.Color.FromArgb(255, 255, 255, 255),
+            }).AsTask(cancel);
+            var decoder = await BitmapDecoder.CreateAsync(rendered).AsTask(cancel);
+            actualWidth = decoder.PixelWidth;
+            actualHeight = decoder.PixelHeight;
+            pixels = (await decoder.GetPixelDataAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Ignore, new BitmapTransform(),
+                ExifOrientationMode.IgnoreExifOrientation, ColorManagementMode.DoNotColorManage).AsTask(cancel)).DetachPixelData();
+        } // release rendered surface before allocating JPEG output
+
         if (grayscale)
             for (int i = 0; i < pixels.Length; i += 4)
                 pixels[i] = pixels[i + 1] = pixels[i + 2] = (byte)((pixels[i] * 29 + pixels[i + 1] * 150 + pixels[i + 2] * 77) >> 8);
 
         using var jpeg = new InMemoryRandomAccessStream();
         var options = new BitmapPropertySet { { "ImageQuality", new BitmapTypedValue((float)quality, Windows.Foundation.PropertyType.Single) } };
-        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.JpegEncoderId, jpeg, options);
-        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Ignore, decoder.PixelWidth, decoder.PixelHeight, 96, 96, pixels);
-        await encoder.FlushAsync();
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.JpegEncoderId, jpeg, options).AsTask(cancel);
+        encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Ignore, actualWidth, actualHeight, 96, 96, pixels);
+        await encoder.FlushAsync().AsTask(cancel);
 
         var bytes = new byte[jpeg.Size];
         jpeg.Seek(0);
-        await jpeg.ReadAsync(bytes.AsBuffer(), (uint)bytes.Length, InputStreamOptions.None);
-        return bytes;
+        await jpeg.ReadAsync(bytes.AsBuffer(), (uint)bytes.Length, InputStreamOptions.None).AsTask(cancel);
+        return (bytes, actualWidth, actualHeight);
     }
 
     static void RefuseSameFile(string source, string destination)

@@ -12,7 +12,7 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         // Files on the command line (Explorer's right-click menu) are squeezed straight away.
-        // "--pin" starts as a floating window; "--background" (used at login) starts hidden in the tray;
+        // "--pin" keeps the window open on blur; "--background" (used at login) starts hidden in the tray;
         // "--queue" stages the files for per-file review instead of squeezing them.
         var arguments = Environment.GetCommandLineArgs().Skip(1).ToArray();
         if (!SingleInstance.TryBecomePrimary(a =>
@@ -30,9 +30,12 @@ public partial class App : Application
         string[][] early;
         lock (_early) { _window = window; early = [.. _early]; }
         foreach (var forwarded in early) window.HandleArguments(forwarded);
-        Tray.Add(_window.Handle, "SqueezeBar", onClick: _window.Toggle, onRightClick: _window.ShowFlyout);
+        Tray.Add(_window.Handle, _window.DispatcherQueue, "SqueezeBar", onClick: _window.Toggle, new Tray.TrayMenuActions(
+            Open: _window.ShowFlyout,
+            ResetPosition: _window.ResetWindowPosition,
+            ClearHistory: _window.ClearHistoryFromTray,
+            Quit: _window.QuitApp));
         if (!arguments.Contains("--background")) _window.ShowFlyout();
-        if (arguments.Contains("--pin")) _window.TogglePin();
         var files = arguments.Where(a => !a.StartsWith("--")).ToList();
         _window.Open(files, queue: arguments.Contains("--queue"));
     }

@@ -32,7 +32,7 @@ public enum ImageFormatPolicy { PreserveOriginal, HeicModern, WebpModern, AvifMo
 /// <summary>Value is the bitrate in bits per second.</summary>
 public enum AudioBitratePreference
 {
-    K16 = 16_000, K32 = 32_000, K64 = 64_000, K128 = 128_000, K192 = 192_000, K256 = 256_000, K320 = 320_000
+    K8 = 8_000, K16 = 16_000, K32 = 32_000, K64 = 64_000, K128 = 128_000, K192 = 192_000, K256 = 256_000, K320 = 320_000
 }
 
 public enum VideoCodecPreference { Hevc, H264, Gif }
@@ -115,6 +115,7 @@ public sealed class StagedQueueItem
     public VideoCodecPreference CustomVideoCodec { get; set; }
     public VideoFramerateOption CustomVideoFramerate { get; set; }
     public bool CustomVideoRemoveAudio { get; set; }
+    public GifFramerateOption CustomGifFramerate { get; set; }
     public AudioBitratePreference CustomAudioBitrate { get; set; }
     public PdfDpiOption CustomPdfDpi { get; set; }
     public double CustomPdfImageQuality { get; set; }
@@ -140,6 +141,7 @@ public sealed class StagedQueueItem
         CustomVideoCodec = baseConfig.VideoCodec;
         CustomVideoFramerate = baseConfig.VideoFramerate;
         CustomVideoRemoveAudio = baseConfig.VideoRemoveAudio;
+        CustomGifFramerate = baseConfig.GifFramerate;
         CustomAudioBitrate = baseConfig.AudioBitrate;
         CustomPdfDpi = baseConfig.PdfDpi;
         CustomPdfImageQuality = baseConfig.PdfImageQuality;
@@ -166,6 +168,7 @@ public sealed class StagedQueueItem
                 VideoCodec = CustomVideoCodec,
                 VideoFramerate = CustomVideoFramerate,
                 VideoRemoveAudio = CustomVideoRemoveAudio,
+                GifFramerate = CustomGifFramerate,
             },
             MediaType.Audio => baseConfig with { AudioBitrate = CustomAudioBitrate },
             MediaType.Pdf => baseConfig with
@@ -184,3 +187,128 @@ public sealed class StagedQueueItem
         };
     }
 }
+
+/// <summary>Saved cross-category compression profile, ported from macOS v1.2.6 CompressionProfile.</summary>
+public sealed record CompressionProfile
+{
+    public Guid Id { get; init; } = Guid.NewGuid();
+    public string Name { get; init; } = "Balanced";
+    public double ImageQuality { get; init; } = 0.80;
+    public double ImageResolutionScale { get; init; } = 1.0;
+    public ImageFormatPolicy ImageFormatPolicy { get; init; } = ImageFormatPolicy.PreserveOriginal;
+    public double VideoQuality { get; init; } = 0.75;
+    public double VideoResolutionScale { get; init; } = 1.0;
+    public VideoCodecPreference VideoCodec { get; init; } = VideoCodecPreference.Hevc;
+    public VideoFramerateOption VideoFramerate { get; init; } = VideoFramerateOption.Original;
+    public bool VideoRemoveAudio { get; init; }
+    public GifFramerateOption GifFramerate { get; init; } = GifFramerateOption.Half15;
+    public AudioBitratePreference AudioBitrate { get; init; } = AudioBitratePreference.K128;
+    public PdfDpiOption PdfDpi { get; init; } = PdfDpiOption.Dpi150;
+    public double PdfImageQuality { get; init; } = 0.75;
+    public bool PdfGrayscale { get; init; }
+    public bool PdfStripMetadata { get; init; } = true;
+
+    public CompressionConfiguration ApplyTo(CompressionConfiguration config, Func<string, bool>? canEncodeImage = null)
+    {
+        var imgPolicy = ImageFormatPolicy;
+        if (canEncodeImage is not null)
+        {
+            string? ext = imgPolicy switch
+            {
+                ImageFormatPolicy.HeicModern => "heic",
+                ImageFormatPolicy.WebpModern => "webp",
+                ImageFormatPolicy.AvifModern => "avif",
+                _ => null,
+            };
+            if (ext is not null && !canEncodeImage(ext)) imgPolicy = ImageFormatPolicy.PreserveOriginal;
+        }
+        return config with
+        {
+            TargetSizeMode = TargetSizeMode.Off,
+            ImageQuality = ImageQuality,
+            ImageResolutionScale = ImageResolutionScale,
+            ImageFormatPolicy = imgPolicy,
+            VideoQuality = VideoQuality,
+            VideoResolutionScale = VideoResolutionScale,
+            VideoCodec = VideoCodec,
+            VideoFramerate = VideoFramerate,
+            VideoRemoveAudio = VideoRemoveAudio,
+            GifFramerate = GifFramerate,
+            AudioBitrate = AudioBitrate,
+            PdfDpi = PdfDpi,
+            PdfImageQuality = PdfImageQuality,
+            PdfGrayscale = PdfGrayscale,
+            PdfStripMetadata = PdfStripMetadata,
+        };
+    }
+
+    public bool Matches(CompressionConfiguration c) =>
+        Math.Abs(ImageQuality - c.ImageQuality) < 0.005
+        && Math.Abs(ImageResolutionScale - c.ImageResolutionScale) < 0.005
+        && ImageFormatPolicy == c.ImageFormatPolicy
+        && Math.Abs(VideoQuality - c.VideoQuality) < 0.005
+        && Math.Abs(VideoResolutionScale - c.VideoResolutionScale) < 0.005
+        && VideoCodec == c.VideoCodec
+        && VideoFramerate == c.VideoFramerate
+        && VideoRemoveAudio == c.VideoRemoveAudio
+        && GifFramerate == c.GifFramerate
+        && AudioBitrate == c.AudioBitrate
+        && PdfDpi == c.PdfDpi
+        && Math.Abs(PdfImageQuality - c.PdfImageQuality) < 0.005
+        && PdfGrayscale == c.PdfGrayscale
+        && PdfStripMetadata == c.PdfStripMetadata;
+
+    public static CompressionProfile FromConfiguration(string name, CompressionConfiguration c, Guid? id = null) => new()
+    {
+        Id = id ?? Guid.NewGuid(),
+        Name = string.IsNullOrWhiteSpace(name) ? "Custom Profile" : name.Trim(),
+        ImageQuality = c.ImageQuality,
+        ImageResolutionScale = c.ImageResolutionScale,
+        ImageFormatPolicy = c.ImageFormatPolicy,
+        VideoQuality = c.VideoQuality,
+        VideoResolutionScale = c.VideoResolutionScale,
+        VideoCodec = c.VideoCodec,
+        VideoFramerate = c.VideoFramerate,
+        VideoRemoveAudio = c.VideoRemoveAudio,
+        GifFramerate = c.GifFramerate,
+        AudioBitrate = c.AudioBitrate,
+        PdfDpi = c.PdfDpi,
+        PdfImageQuality = c.PdfImageQuality,
+        PdfGrayscale = c.PdfGrayscale,
+        PdfStripMetadata = c.PdfStripMetadata,
+    };
+
+    public static List<CompressionProfile> DefaultProfiles() =>
+    [
+        new()
+        {
+            Id = new Guid("11111111-1111-1111-1111-111111111111"),
+            Name = "Balanced",
+            ImageQuality = 0.80, ImageResolutionScale = 1.0, ImageFormatPolicy = ImageFormatPolicy.PreserveOriginal,
+            VideoQuality = 0.75, VideoResolutionScale = 1.0, VideoCodec = VideoCodecPreference.Hevc, VideoFramerate = VideoFramerateOption.Original,
+            GifFramerate = GifFramerateOption.Half15, AudioBitrate = AudioBitratePreference.K128,
+            PdfDpi = PdfDpiOption.Dpi150, PdfImageQuality = 0.75, PdfGrayscale = false, PdfStripMetadata = true,
+        },
+        new()
+        {
+            Id = new Guid("22222222-2222-2222-2222-222222222222"),
+            Name = "Compact",
+            ImageQuality = 0.60, ImageResolutionScale = 0.75, ImageFormatPolicy = ImageFormatPolicy.HeicModern,
+            VideoQuality = 0.55, VideoResolutionScale = 0.75, VideoCodec = VideoCodecPreference.Hevc, VideoFramerate = VideoFramerateOption.Fps30,
+            GifFramerate = GifFramerateOption.Compact10, AudioBitrate = AudioBitratePreference.K64,
+            PdfDpi = PdfDpiOption.Dpi72, PdfImageQuality = 0.55, PdfGrayscale = false, PdfStripMetadata = true,
+        },
+        new()
+        {
+            Id = new Guid("33333333-3333-3333-3333-333333333333"),
+            Name = "High Quality",
+            ImageQuality = 0.90, ImageResolutionScale = 1.0, ImageFormatPolicy = ImageFormatPolicy.PreserveOriginal,
+            VideoQuality = 0.90, VideoResolutionScale = 1.0, VideoCodec = VideoCodecPreference.Hevc, VideoFramerate = VideoFramerateOption.Original,
+            GifFramerate = GifFramerateOption.Smooth24, AudioBitrate = AudioBitratePreference.K256,
+            PdfDpi = PdfDpiOption.Dpi300, PdfImageQuality = 0.90, PdfGrayscale = false, PdfStripMetadata = false,
+        },
+    ];
+}
+
+/// <summary>A retained failed job card so errors stay visible until dismissed.</summary>
+public sealed record FailedJob(Guid Id, string FileName, string Message, DateTimeOffset Timestamp);

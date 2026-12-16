@@ -1,12 +1,13 @@
 namespace SqueezeBar.Core;
 
 /// <summary>Pause/cancel switch shared between the UI and a running encode. Safe to use from any thread.</summary>
-public sealed class JobControl
+public sealed class JobControl : IDisposable
 {
     readonly object _gate = new();
     readonly CancellationTokenSource _cts = new();
     bool _paused;
     bool _cancelled;
+    bool _disposed;
 
     /// <summary>Cancelled together with the job; pass it to async platform APIs.</summary>
     public CancellationToken Token => _cts.Token;
@@ -16,7 +17,7 @@ public sealed class JobControl
 
     public void Pause()
     {
-        lock (_gate) { if (!_cancelled) _paused = true; }
+        lock (_gate) { if (!_cancelled && !_disposed) _paused = true; }
     }
 
     public void Resume()
@@ -26,8 +27,15 @@ public sealed class JobControl
 
     public void Cancel()
     {
-        lock (_gate) { _cancelled = true; _paused = false; Monitor.PulseAll(_gate); }
-        _cts.Cancel();
+        lock (_gate)
+        {
+            _cancelled = true;
+            _paused = false;
+            Monitor.PulseAll(_gate);
+            if (_disposed) return;
+        }
+        try { _cts.Cancel(); }
+        catch (ObjectDisposedException) { }
     }
 
     /// <summary>
@@ -38,8 +46,20 @@ public sealed class JobControl
     {
         lock (_gate)
         {
-            while (_paused && !_cancelled) Monitor.Wait(_gate);
-            return !_cancelled;
+            while (_paused && !_cancelled && !_disposed) Monitor.Wait(_gate);
+            return !_cancelled && !_disposed;
         }
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _paused = false;
+            Monitor.PulseAll(_gate);
+        }
+        _cts.Dispose();
     }
 }

@@ -72,9 +72,22 @@ public sealed class MediaCompressionEngine(IReadOnlyDictionary<MediaType, Compre
 
         await Task.WhenAll(jobs.Select(async job =>
         {
-            await _slots.WaitAsync();
+            var control = _controls[job.Id];
+            bool entered = false;
+            try
+            {
+                await _slots.WaitAsync(control.Token);
+                entered = true;
+            }
+            catch (OperationCanceledException)
+            {
+                if (_controls.TryRemove(job.Id, out var cancelledControl)) cancelledControl.Dispose();
+                JobFinished?.Invoke(job.Id, null, Cancelled);
+                return;
+            }
+
             try { await ProcessSingleFileAsync(job.Id, job.Path, job.Type, job.Config, targetFolderId); }
-            finally { _slots.Release(); }
+            finally { if (entered) _slots.Release(); }
         }));
 
         BatchFinished?.Invoke();
@@ -94,13 +107,18 @@ public sealed class MediaCompressionEngine(IReadOnlyDictionary<MediaType, Compre
             var progress = new PercentGate(p => JobProgress?.Invoke(jobId, p));
             progress.Report(0.05);
 
-            // First beside the source (or the configured folder); on any failure, once more into Downloads.
+            // First beside the source (or the configured folder); on write/permission failure, once more into Downloads.
             Exception? failure = null;
+            string? firstFolder = null;
             foreach (var folder in new[] { null, FallbackFolder })
             {
+                if (folder is not null && firstFolder is not null &&
+                    string.Equals(Path.GetFullPath(folder), Path.GetFullPath(firstFolder), StringComparison.OrdinalIgnoreCase))
+                    break;
                 try
                 {
                     destination = ReserveDestination(jobId, path, type, config, folder);
+                    firstFolder ??= Path.GetDirectoryName(destination);
                     await Task.Run(() => compressors[type](path, destination, config, control, progress));
                     failure = null;
                     break;
@@ -110,6 +128,8 @@ public sealed class MediaCompressionEngine(IReadOnlyDictionary<MediaType, Compre
                     failure = e;
                     TryDelete(destination);
                     if (control.IsCancelled) break;
+                    // Only retry into Downloads on destination I/O/permission errors, not corrupt inputs or unsupported codecs.
+                    if (e is not (UnauthorizedAccessException or DirectoryNotFoundException or IOException)) break;
                 }
             }
 
@@ -132,7 +152,7 @@ public sealed class MediaCompressionEngine(IReadOnlyDictionary<MediaType, Compre
         finally
         {
             lock (_destinations) _destinations.Remove(jobId);
-            _controls.TryRemove(jobId, out _);
+            if (_controls.TryRemove(jobId, out var c)) c.Dispose();
         }
     }
 
@@ -140,7 +160,11 @@ public sealed class MediaCompressionEngine(IReadOnlyDictionary<MediaType, Compre
     string ReserveDestination(Guid jobId, string source, MediaType type, CompressionConfiguration config, string? fallbackFolder)
     {
         var folder = fallbackFolder ?? Path.GetDirectoryName(Path.GetFullPath(source))!;
-        if (fallbackFolder is null)
+        if (fallbackFolder is not null)
+        {
+            Directory.CreateDirectory(folder);
+        }
+        else
         {
             if (!string.IsNullOrEmpty(config.CustomOutputFolder) && Directory.Exists(config.CustomOutputFolder))
                 folder = config.CustomOutputFolder;
@@ -167,7 +191,7 @@ public sealed class MediaCompressionEngine(IReadOnlyDictionary<MediaType, Compre
     /// </summary>
     public static string OutputSuffix(string? suffix)
     {
-        var clean = string.Concat((suffix ?? "").Where(c => !InvalidNameChars.Contains(c)));
+        var clean = string.Concat((suffix ?? "").Where(c => !InvalidNameChars.Contains(c))).TrimEnd(' ', '.');
         return clean.Length == 0 ? "_min" : clean;
     }
 
@@ -202,14 +226,18 @@ public sealed class MediaCompressionEngine(IReadOnlyDictionary<MediaType, Compre
     public static string UniqueDestination(string folder, string baseName, string suffix, string extension, string source, IReadOnlySet<string>? reserved = null)
     {
         var sourcePath = Path.GetFullPath(source);
-        bool IsTaken(string candidate) =>
-            File.Exists(candidate)
-            || reserved?.Contains(candidate) == true
-            || string.Equals(Path.GetFullPath(candidate), sourcePath, StringComparison.OrdinalIgnoreCase);
+        bool IsTaken(string candidate)
+        {
+            var full = Path.GetFullPath(candidate);
+            return File.Exists(full)
+                || Directory.Exists(full)
+                || reserved?.Contains(full) == true
+                || string.Equals(full, sourcePath, StringComparison.OrdinalIgnoreCase);
+        }
 
-        var candidate = Path.Combine(folder, $"{baseName}{suffix}.{extension}");
+        var candidate = Path.GetFullPath(Path.Combine(folder, $"{baseName}{suffix}.{extension}"));
         for (int counter = 1; IsTaken(candidate); counter++)
-            candidate = Path.Combine(folder, $"{baseName}{suffix} ({counter}).{extension}");
+            candidate = Path.GetFullPath(Path.Combine(folder, $"{baseName}{suffix} ({counter}).{extension}"));
         return candidate;
     }
 
@@ -220,7 +248,7 @@ public sealed class MediaCompressionEngine(IReadOnlyDictionary<MediaType, Compre
         {
             RecurseSubdirectories = true,
             IgnoreInaccessible = true,
-            AttributesToSkip = FileAttributes.Hidden | FileAttributes.System,
+            AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | FileAttributes.ReparsePoint,
         };
         return paths
             .SelectMany(p => Directory.Exists(p) ? Directory.EnumerateFiles(p, "*", options) : File.Exists(p) ? [p] : [])
@@ -233,7 +261,12 @@ public sealed class MediaCompressionEngine(IReadOnlyDictionary<MediaType, Compre
     async Task<string?> ProbeAsync(string path, MediaType type)
     {
         if (ProbeDimensions is null) return null;
-        try { return await ProbeDimensions(path, type); }
+        try
+        {
+            var probeTask = ProbeDimensions(path, type);
+            var completed = await Task.WhenAny(probeTask, Task.Delay(TimeSpan.FromSeconds(15)));
+            return completed == probeTask ? await probeTask : null;
+        }
         catch { return null; }
     }
 
