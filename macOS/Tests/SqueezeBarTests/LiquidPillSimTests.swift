@@ -84,24 +84,21 @@ final class LiquidPillSimTests: XCTestCase {
         XCTAssertTrue(sim.isSettled)
     }
 
-    func testReselectionAtMinimumSphereWidthSettles() {
+    func testReselectionAtPeakStretchSettles() {
         let probe = LiquidPillSim()
         probe.update(target: rect(0), drag: nil, at: 0)
         probe.update(target: rect(300), drag: nil, at: 0)
         var peakTime = 0.0
-        var minWidth = CGFloat.greatestFiniteMagnitude
-        var maxOrb: CGFloat = 0
+        var maxWidth: CGFloat = 0
         for frame in 1...60 {
             let time = Double(frame) / 120
             probe.advance(to: time)
             let shape = probe.shape
             let width = shape.maxX - shape.minX
-            if width < minWidth { minWidth = width; peakTime = time }
-            maxOrb = max(maxOrb, shape.orb)
+            if width > maxWidth { maxWidth = width; peakTime = time }
         }
-        // Mid-flight the pill contracts to a circle/sphere near its height (28 pt).
-        XCTAssertLessThan(minWidth, 30)
-        XCTAssertGreaterThan(maxOrb, 0.9)
+        // Mid-flight the leading edge pulls ahead so the pill stretches smoothly beyond its resting width.
+        XCTAssertGreaterThan(maxWidth, 110)
         let sim = LiquidPillSim()
         sim.update(target: rect(0), drag: nil, at: 0)
         sim.update(target: rect(300), drag: nil, at: 0)
@@ -132,41 +129,39 @@ final class LiquidPillSimTests: XCTestCase {
         XCTAssertEqual(sim.shape.maxX, 246)
         XCTAssertEqual(sim.shape.squash, 0)
         XCTAssertEqual(sim.shape.pinch, 0)
-        XCTAssertEqual(sim.shape.orb, 0)
         sim.update(target: rect(300), drag: nil, at: 2)
         XCTAssertFalse(sim.isSettled)
         advance(sim, from: 2, duration: 1.5)
         XCTAssertTrue(sim.isSettled)
     }
 
-    func testSingleMoveContractsToCircleThenBlooms() {
+    func testSingleMoveStretchesSmoothlyAndSettles() {
         let sim = LiquidPillSim()
         sim.update(target: rect(0), drag: nil, at: 0)
         sim.update(target: rect(300), drag: nil, at: 0)
 
-        var minAspectRatio = CGFloat.greatestFiniteMagnitude
-        var maxOrb: CGFloat = 0
+        var maxWidth: CGFloat = 0
+        var minWidth = CGFloat.greatestFiniteMagnitude
         for frame in 1...120 {
             sim.advance(to: Double(frame) / 120)
             let shape = sim.shape
             let width = shape.maxX - shape.minX
-            XCTAssertEqual(shape.pinch, 0)
-            XCTAssertEqual(shape.squash, 0)
             XCTAssertGreaterThanOrEqual(width + 1e-6, shape.height)
-            minAspectRatio = min(minAspectRatio, width / shape.height)
-            maxOrb = max(maxOrb, shape.orb)
+            maxWidth = max(maxWidth, width)
+            minWidth = min(minWidth, width)
         }
 
-        // Reaches a near-1:1 circle/sphere in transit, then settles cleanly at target pill dimensions.
-        XCTAssertLessThan(minAspectRatio, 1.1)
-        XCTAssertGreaterThan(maxOrb, 0.9)
+        // Stretches smoothly in flight without collapsing into a tiny dot, then settles cleanly at target.
+        XCTAssertGreaterThan(maxWidth, 110)
+        XCTAssertGreaterThan(minWidth, 85)
         XCTAssertTrue(sim.isSettled)
         XCTAssertEqual(sim.shape.minX, 300.0, accuracy: 1e-6)
         XCTAssertEqual(sim.shape.maxX, 396.0, accuracy: 1e-6)
-        XCTAssertEqual(sim.shape.orb, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(sim.shape.pinch, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(sim.shape.squash, 0.0, accuracy: 1e-6)
     }
 
-    func testDragContractsIntoSphereAndBloomsOnRelease() {
+    func testDragTracksCursorSmoothlyAndSettlesOnRelease() {
         let sim = LiquidPillSim()
         let first = rect(0, width: 180)
         let second = rect(182, width: 180)
@@ -180,58 +175,35 @@ final class LiquidPillSimTests: XCTestCase {
             sim.update(target: first, drag: (center: dragX, option: nearest), at: t)
             sim.advance(to: t)
         }
-        let midDragWidth = sim.shape.maxX - sim.shape.minX
-        XCTAssertLessThan(midDragWidth, first.width * 0.5)
-        XCTAssertGreaterThan(sim.shape.orb, 0.5)
+        let midDragCenter = (sim.shape.minX + sim.shape.maxX) / 2
+        XCTAssertGreaterThan(midDragCenter, first.midX + 40)
 
-        // Release on second tab and verify smooth bloom to full tab width.
+        // Release on second tab and verify smooth settle to exact target bounds.
         sim.update(target: second, drag: nil, at: 16.0 / 120)
         advance(sim, from: 16.0 / 120, duration: 1.5)
         XCTAssertTrue(sim.isSettled)
         XCTAssertEqual(sim.shape.minX, second.minX, accuracy: 1e-6)
         XCTAssertEqual(sim.shape.maxX, second.maxX, accuracy: 1e-6)
-        XCTAssertEqual(sim.shape.orb, 0, accuracy: 1e-6)
     }
 
-    func testDirectionalFillStartsFromIncomingSide() {
+    func testLeadingEdgeLeadsAndTrailingEdgeFollows() {
         let left = rect(0, width: 200)
         let right = rect(202, width: 200)
 
-        // Left -> Right: left edge lands at right.minX while right edge fills rightward.
+        // Left -> Right: right (leading) edge advances farther toward right.maxX than left edge toward right.minX.
         let simRight = LiquidPillSim()
         simRight.update(target: left, drag: nil, at: 0)
         simRight.update(target: right, drag: nil, at: 0)
-        advance(simRight, from: 0, duration: 0.22)
+        advance(simRight, from: 0, duration: 0.08)
         let midRight = simRight.shape
-        XCTAssertLessThan(abs(midRight.minX - right.minX), 15)
-        XCTAssertGreaterThan(right.maxX - midRight.maxX, 30)
+        XCTAssertGreaterThan(midRight.maxX - left.maxX, midRight.minX - left.minX)
 
-        // Right -> Left: right edge lands at left.maxX while left edge fills leftward.
+        // Right -> Left: left (leading) edge advances farther toward left.minX than right edge toward left.maxX.
         let simLeft = LiquidPillSim()
         simLeft.update(target: right, drag: nil, at: 0)
         simLeft.update(target: left, drag: nil, at: 0)
-        advance(simLeft, from: 0, duration: 0.22)
+        advance(simLeft, from: 0, duration: 0.08)
         let midLeft = simLeft.shape
-        XCTAssertLessThan(abs(midLeft.maxX - left.maxX), 15)
-        XCTAssertGreaterThan(midLeft.minX - left.minX, 30)
-    }
-
-    func testLeadingEdgeMovesForwardWhileGatheringIntoSphere() {
-        let left = rect(0, width: 220)
-        let right = rect(222, width: 220)
-        let sim = LiquidPillSim()
-        sim.update(target: left, drag: nil, at: 0)
-        sim.update(target: right, drag: nil, at: 0)
-
-        var minWidth = CGFloat.greatestFiniteMagnitude
-        for frame in 1...60 {
-            sim.advance(to: Double(frame) / 120)
-            let shape = sim.shape
-            // Right (leading) edge must never retreat behind its starting position (220).
-            XCTAssertGreaterThanOrEqual(shape.maxX, left.maxX - 0.5)
-            minWidth = min(minWidth, shape.maxX - shape.minX)
-        }
-        // Still gathers into a compact sphere/circle in transit.
-        XCTAssertLessThan(minWidth, 40)
+        XCTAssertGreaterThan(right.minX - midLeft.minX, right.maxX - midLeft.maxX)
     }
 }

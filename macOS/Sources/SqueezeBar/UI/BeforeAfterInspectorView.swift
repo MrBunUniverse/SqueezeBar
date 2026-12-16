@@ -1538,6 +1538,7 @@ public final class InspectorWindowController: NSObject, NSWindowDelegate {
         win.hasShadow = true
         win.setContentSize(NSSize(width: 840, height: 600))
         win.center()
+        win.isReleasedWhenClosed = false
         win.delegate = self
         
         self.window = win
