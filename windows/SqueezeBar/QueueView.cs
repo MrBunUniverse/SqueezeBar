@@ -21,6 +21,8 @@ sealed class QueueView
     readonly MainWindow _window;
     readonly List<StagedQueueItem> _items = [];
     bool _targeted;
+    Border? _queueCard;
+    Button? _emptyRow;
 
     public QueueView(StackPanel host, AppState state, MainWindow window)
     {
@@ -41,8 +43,15 @@ sealed class QueueView
         {
             e.Handled = true;
             SetTargeted(false);
-            if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
-            Add((await e.DataView.GetStorageItemsAsync()).Select(i => i.Path).ToList());
+            try
+            {
+                if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+                Add((await e.DataView.GetStorageItemsAsync()).Select(i => i.Path).ToList());
+            }
+            catch (Exception ex)
+            {
+                _window.RecordUiFailure("Queue drop", ex.Message);
+            }
         };
         Refresh();
     }
@@ -51,7 +60,16 @@ sealed class QueueView
     {
         if (_targeted == targeted) return;
         _targeted = targeted;
-        Refresh();
+        // Highlight drop target in place without rebuilding all queue rows & flyouts on DragOver.
+        if (_queueCard is not null)
+        {
+            _queueCard.BorderBrush = targeted ? Ui.AccentBrush : new SolidColorBrush(Color.FromArgb(Ui.ScaleAlpha(20), 255, 255, 255));
+        }
+        else if (_emptyRow is not null)
+        {
+            _emptyRow.Background = new SolidColorBrush(targeted ? Color.FromArgb(31, Ui.Accent.R, Ui.Accent.G, Ui.Accent.B) : Color.FromArgb(Ui.ScaleAlpha(12), 255, 255, 255));
+            _emptyRow.BorderBrush = new SolidColorBrush(targeted ? Color.FromArgb(204, Ui.Accent.R, Ui.Accent.G, Ui.Accent.B) : Microsoft.UI.Colors.Transparent);
+        }
     }
 
     public void Add(IReadOnlyList<string> paths)
@@ -59,11 +77,18 @@ sealed class QueueView
         var config = _state.Config;
         _ = Task.Run(() =>
         {
-            var items = MediaCompressionEngine.GatherMediaFiles(paths)
-                .Select(p => new StagedQueueItem(p, new FileInfo(p).Length, MediaTypes.Classify(p), config)).ToList();
+            var items = new List<StagedQueueItem>();
+            foreach (var p in MediaCompressionEngine.GatherMediaFiles(paths))
+            {
+                try
+                {
+                    long len = new FileInfo(p).Length;
+                    items.Add(new StagedQueueItem(p, len, MediaTypes.Classify(p), config));
+                }
+                catch { }
+            }
             _host.DispatcherQueue.TryEnqueue(() =>
             {
-                // The same file dropped twice stays one entry.
                 _items.AddRange(items.Where(n => !_items.Any(o => string.Equals(o.FilePath, n.FilePath, StringComparison.OrdinalIgnoreCase))));
                 Refresh();
             });
@@ -74,10 +99,21 @@ sealed class QueueView
     public void Refresh()
     {
         _host.Children.Clear();
-        _host.Children.Add(_items.Count == 0 ? EmptyRow() : QueueCard());
+        _queueCard = null;
+        _emptyRow = null;
+        if (_items.Count == 0)
+        {
+            _emptyRow = EmptyRow();
+            _host.Children.Add(_emptyRow);
+        }
+        else
+        {
+            _queueCard = QueueCard();
+            _host.Children.Add(_queueCard);
+        }
     }
 
-    UIElement EmptyRow()
+    Button EmptyRow()
     {
         var detail = Ui.Text("Drop files here to set options per file before squeezing", 10.5, secondary: true);
         detail.TextWrapping = TextWrapping.Wrap;
@@ -86,7 +122,7 @@ sealed class QueueView
             Orientation = Orientation.Horizontal, Spacing = 10,
             Children =
             {
-                Ui.Icon(_targeted ? "" : "", 13, _targeted ? Ui.AccentBrush : Ui.Secondary),
+                Ui.Icon(_targeted ? "\uE896" : "\uE9E9", 13, _targeted ? Ui.AccentBrush : Ui.Secondary),
                 new StackPanel { Spacing = 2, Children = { Ui.Text(_targeted ? "Drop to Add to Queue" : "Review settings first", 12, semibold: true), detail } },
             },
         };
@@ -99,18 +135,23 @@ sealed class QueueView
         };
         AutomationProperties.SetName(row, "Review settings first");
         ToolTipService.SetToolTip(row, "Drop files here, or click to choose files to review before squeezing");
-        row.Click += async (_, _) => { if (await _window.PickFilesAsync() is { Count: > 0 } files) Add(files); };
-        return row;
+        row.Click += async (_, _) =>
+        {
+            try { if (await _window.PickFilesAsync() is { Count: > 0 } files) Add(files); }
+            catch (Exception ex) { _window.RecordUiFailure("File picker", ex.Message); }
+        };
+        return Ui.AttachBounce(row, hover: 1.015f, press: 0.97f);
     }
 
-    UIElement QueueCard()
+    Border QueueCard()
     {
+        var squeezeText = Ui.Text($"Squeeze All ({_items.Count})", 11, semibold: true);
+        squeezeText.Foreground = Ui.OnAccent;
         var squeeze = new Button
         {
-            Style = (Style)Application.Current.Resources["Plain"], Content = Ui.Text($"Squeeze {_items.Count}", 11, semibold: true),
+            Style = (Style)Application.Current.Resources["Plain"], Content = squeezeText,
             Background = Ui.AccentBrush, Foreground = Ui.OnAccent, CornerRadius = new CornerRadius(11), Padding = new Thickness(10, 3, 10, 3),
         };
-        ((TextBlock)squeeze.Content).Foreground = Ui.OnAccent;
         AutomationProperties.SetName(squeeze, "Squeeze queue");
         squeeze.Click += (_, _) =>
         {
@@ -120,6 +161,7 @@ sealed class QueueView
             Refresh();
             _ = Task.Run(() => _state.Engine.ProcessStagedAsync(batch, config));
         };
+        Ui.AttachBounce(squeeze);
         var clear = new Button { Style = (Style)Application.Current.Resources["Plain"], Content = Ui.Text("Clear", 11, secondary: true), Padding = new Thickness(6, 3, 6, 3), CornerRadius = new CornerRadius(6) };
         AutomationProperties.SetName(clear, "Clear queue");
         clear.Click += (_, _) => { _items.Clear(); Refresh(); };
@@ -131,22 +173,28 @@ sealed class QueueView
         var list = new StackPanel { Spacing = 6, Children = { header } };
         foreach (var item in _items)
         {
-            var name = Ui.Text(System.IO.Path.GetFileName(item.FilePath), 12, semibold: true);
+            var name = Ui.Text(Path.GetFileName(item.FilePath), 12, semibold: true);
             name.TextTrimming = TextTrimming.CharacterEllipsis;
             var summary = Ui.Text(Summary(item), 10.5, secondary: true);
-            var settings = Ui.IconButton("", "File settings");
-            settings.Flyout = new Flyout { Content = SettingsPanel(item, () => summary.Text = Summary(item)), Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
-            var remove = Ui.IconButton("", "Remove from queue");
+            var settings = Ui.IconButton("\uE713", "File settings");
+            var flyout = new Flyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
+            flyout.Opening += (_, _) => flyout.Content ??= SettingsPanel(item, () => summary.Text = Summary(item));
+            settings.Flyout = flyout;
+            var remove = Ui.IconButton("\uE711", "Remove from queue");
             remove.Click += (_, _) => { _items.Remove(item); Refresh(); };
 
+            var thumb = ThumbnailCache.CreateBox(item.FilePath, item.MediaType, 32);
             var row = new Grid { ColumnSpacing = 8 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            row.Children.Add(new StackPanel { Spacing = 2, Children = { name, summary } });
-            Grid.SetColumn(settings, 1); row.Children.Add(settings);
-            Grid.SetColumn(remove, 2); row.Children.Add(remove);
-            list.Children.Add(new Border { Child = row, Padding = new Thickness(10, 7, 6, 7), CornerRadius = new CornerRadius(8), Background = new SolidColorBrush(Color.FromArgb(10, 255, 255, 255)) });
+            row.Children.Add(thumb);
+            var infoStack = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center, Children = { name, summary } };
+            Grid.SetColumn(infoStack, 1); row.Children.Add(infoStack);
+            Grid.SetColumn(settings, 2); row.Children.Add(settings);
+            Grid.SetColumn(remove, 3); row.Children.Add(remove);
+            list.Children.Add(new Border { Child = row, Padding = new Thickness(8, 6, 6, 6), CornerRadius = new CornerRadius(8), Background = new SolidColorBrush(Color.FromArgb(Ui.ScaleAlpha(12), 255, 255, 255)) });
         }
         var card = Ui.Card(list);
         if (_targeted) card.BorderBrush = Ui.AccentBrush;
@@ -156,8 +204,6 @@ sealed class QueueView
     static string Summary(StagedQueueItem item)
     {
         string size = Ui.Bytes(item.OriginalSize);
-        if (item.CustomTargetSizeMode != TargetSizeMode.Off)
-            size += $"  ·  ≤ {new CompressionConfiguration { TargetSizeMode = item.CustomTargetSizeMode, CustomTargetSizeMB = item.CustomTargetSizeMB }.EffectiveTargetSizeMB:0} MB";
         return item.MediaType switch
         {
             MediaType.Image => $"{size}  ·  {item.CustomQuality * 100:0}% quality",
@@ -171,12 +217,12 @@ sealed class QueueView
     static StackPanel SettingsPanel(StagedQueueItem item, Action changed)
     {
         var panel = new StackPanel { Spacing = 12, Width = 340 };
-        void Pills<T>(string title, IReadOnlyList<(T, string)> options, Func<T> get, Action<T> set)
+        void Pills<T>(string title, IReadOnlyList<(T, string)> options, Func<T> get, Action<T> set, Action? onExtra = null)
         {
             panel.Children.Add(new StackPanel
             {
                 Spacing = 6,
-                Children = { Ui.Text(title, 11, semibold: true), new Ui.PillBar<T>(options, v => EqualityComparer<T>.Default.Equals(get(), v), v => { set(v); changed(); }).View },
+                Children = { Ui.Text(title, 11, semibold: true), new Ui.PillBar<T>(options, v => EqualityComparer<T>.Default.Equals(get(), v), v => { set(v); changed(); onExtra?.Invoke(); }).View },
             });
         }
         void Percent(string title, double minimum, Func<double> get, Action<double> set)
@@ -202,8 +248,6 @@ sealed class QueueView
             panel.Children.Add(row);
         }
 
-        Pills("Target size", [(TargetSizeMode.Off, "Manual"), (TargetSizeMode.Discord50, "50 MB"), (TargetSizeMode.Discord25, "25 MB"), (TargetSizeMode.Email10, "10 MB"), (TargetSizeMode.Web2, "2 MB")],
-            () => item.CustomTargetSizeMode, v => item.CustomTargetSizeMode = v);
         switch (item.MediaType)
         {
             case MediaType.Image:
@@ -214,15 +258,31 @@ sealed class QueueView
                 if (Compressors.CanEncodeImage("avif")) formats.Add((ImageFormatPolicy.AvifModern, "AVIF"));
                 if (Compressors.CanEncodeImage("heic")) formats.Insert(1, (ImageFormatPolicy.HeicModern, "HEIC"));
                 Pills("Format", formats, () => item.CustomImageFormat, v => item.CustomImageFormat = v);
-                Switch("Strip EXIF / metadata", () => item.StripMetadata, v => item.StripMetadata = v);
+                Switch("Remove metadata", () => item.StripMetadata, v => item.StripMetadata = v);
                 break;
             case MediaType.Video:
                 Percent("Quality", 0.30, () => item.CustomQuality, v => item.CustomQuality = v);
                 Percent("Resolution", 0.25, () => item.CustomResolutionScale, v => item.CustomResolutionScale = v);
                 var codecs = new List<(VideoCodecPreference, string)> { (VideoCodecPreference.Hevc, "HEVC"), (VideoCodecPreference.H264, "H.264") };
                 if (Ffmpeg.IsAvailable) codecs.Add((VideoCodecPreference.Gif, "GIF"));
-                Pills("Codec", codecs, () => item.CustomVideoCodec, v => item.CustomVideoCodec = v);
-                Pills("Framerate", [(VideoFramerateOption.Original, "Original"), (VideoFramerateOption.Fps60, "60"), (VideoFramerateOption.Fps30, "30"), (VideoFramerateOption.Fps24, "24"), (VideoFramerateOption.Fps15, "15")],
+                var gifRow = new StackPanel
+                {
+                    Spacing = 6,
+                    Visibility = item.CustomVideoCodec == VideoCodecPreference.Gif ? Visibility.Visible : Visibility.Collapsed,
+                    Children =
+                    {
+                        Ui.Text("GIF Framerate", 11, semibold: true),
+                        new Ui.PillBar<GifFramerateOption>(
+                            [(GifFramerateOption.Full, "Full"), (GifFramerateOption.Smooth24, "24"), (GifFramerateOption.Half15, "15"), (GifFramerateOption.Compact10, "10")],
+                            v => item.CustomGifFramerate == v, v => { item.CustomGifFramerate = v; changed(); }).View,
+                    },
+                };
+                Pills("Codec", codecs, () => item.CustomVideoCodec, v => item.CustomVideoCodec = v,
+                    () => gifRow.Visibility = item.CustomVideoCodec == VideoCodecPreference.Gif ? Visibility.Visible : Visibility.Collapsed);
+                panel.Children.Add(gifRow);
+                Pills("Framerate",
+                    [(VideoFramerateOption.Original, "Orig"), (VideoFramerateOption.Fps60, "60"), (VideoFramerateOption.Fps50, "50"), (VideoFramerateOption.Fps30, "30"),
+                     (VideoFramerateOption.Fps25, "25"), (VideoFramerateOption.Fps24, "24"), (VideoFramerateOption.Fps15, "15"), (VideoFramerateOption.Fps12, "12")],
                     () => item.CustomVideoFramerate, v => item.CustomVideoFramerate = v);
                 Switch("Mute / remove audio", () => item.CustomVideoRemoveAudio, v => item.CustomVideoRemoveAudio = v);
                 break;

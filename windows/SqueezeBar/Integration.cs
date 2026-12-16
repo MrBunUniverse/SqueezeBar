@@ -15,13 +15,24 @@ static class StartupEntry
 {
     const string Key = @"Software\Microsoft\Windows\CurrentVersion\Run", Name = "SqueezeBar";
 
-    public static bool IsEnabled => Registry.CurrentUser.OpenSubKey(Key)?.GetValue(Name) is not null;
+    public static bool IsEnabled
+    {
+        get
+        {
+            try { using var key = Registry.CurrentUser.OpenSubKey(Key); return key?.GetValue(Name) is not null; }
+            catch { return false; }
+        }
+    }
 
     public static void Set(bool enabled)
     {
-        using var key = Registry.CurrentUser.CreateSubKey(Key);
-        if (enabled) key.SetValue(Name, $"\"{Environment.ProcessPath}\" --background");
-        else key.DeleteValue(Name, throwOnMissingValue: false);
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(Key);
+            if (enabled) key.SetValue(Name, $"\"{Environment.ProcessPath}\" --background");
+            else key.DeleteValue(Name, throwOnMissingValue: false);
+        }
+        catch { }
     }
 }
 
@@ -34,26 +45,41 @@ static class ExplorerMenu
 {
     static readonly string[] Roots = [@"Software\Classes\*\shell\SqueezeBar", @"Software\Classes\Directory\shell\SqueezeBar"];
 
-    public static bool IsEnabled => Registry.CurrentUser.OpenSubKey(Roots[0]) is not null;
+    public static bool IsEnabled
+    {
+        get
+        {
+            try { using var key = Registry.CurrentUser.OpenSubKey(Roots[0]); return key is not null; }
+            catch { return false; }
+        }
+    }
 
     public static void Set(bool enabled)
     {
-        foreach (var root in Roots)
+        try
         {
-            if (!enabled) { Registry.CurrentUser.DeleteSubKeyTree(root, throwOnMissingSubKey: false); continue; }
-            using var key = Registry.CurrentUser.CreateSubKey(root);
-            key.SetValue("MUIVerb", "Squeeze with SqueezeBar");
-            key.SetValue("Icon", $"\"{Environment.ProcessPath}\"");
-            using var command = key.CreateSubKey("command");
-            command.SetValue("", $"\"{Environment.ProcessPath}\" \"%1\"");
+            foreach (var root in Roots)
+            {
+                if (!enabled) { Registry.CurrentUser.DeleteSubKeyTree(root, throwOnMissingSubKey: false); continue; }
+                using var key = Registry.CurrentUser.CreateSubKey(root);
+                key.SetValue("MUIVerb", "Squeeze with SqueezeBar");
+                key.SetValue("Icon", $"\"{Environment.ProcessPath}\"");
+                using var command = key.CreateSubKey("command");
+                command.SetValue("", $"\"{Environment.ProcessPath}\" \"%1\"");
+            }
         }
+        catch { }
     }
 
     /// <summary>Both entries store the exe path; refresh them if the app folder was moved.</summary>
     public static void RepairPaths()
     {
-        if (IsEnabled) Set(true);
-        if (StartupEntry.IsEnabled) StartupEntry.Set(true);
+        try
+        {
+            if (IsEnabled) Set(true);
+            if (StartupEntry.IsEnabled) StartupEntry.Set(true);
+        }
+        catch { }
     }
 }
 
@@ -123,20 +149,44 @@ static class Sounds
 
 /// <summary>
 /// Dark acrylic.
-/// Stays translucent while the window is unfocused, which a pinned floating window needs.
+/// Stays translucent while the window is unfocused, and responds clearly to both Transparency and Blur sliders.
 /// </summary>
 sealed class GlassBackdrop : SystemBackdrop
 {
     DesktopAcrylicController? _controller;
+    float _tintOpacity = 0.90f;
+    float _luminosityOpacity = 0.45f;
+
+    public void Configure(double transparency, double blur)
+    {
+        // In DesktopAcrylicController, LuminosityOpacity caps how see-through the acrylic is even if TintOpacity is 0.
+        // Scale both tint and luminosity across the transparency range so 0% = deep opaque dark glass and 100% = clear see-through glass,
+        // while Blur independently modulates the frosted luminosity haze within that envelope.
+        double t = Math.Clamp(transparency, 0.0, 1.0);
+        double b = Math.Clamp(blur, 0.0, 1.0);
+
+        double opacityEnvelope = 1.0 - t * 0.94; // 1.00 -> 0.06
+        _tintOpacity = (float)Math.Clamp((1.0 - t) * (0.94 - b * 0.22), 0.0, 0.94);
+        _luminosityOpacity = (float)Math.Clamp(opacityEnvelope * (0.28 + b * 0.72), 0.02, 0.98);
+
+        if (_controller is not null)
+        {
+            _controller.TintOpacity = _tintOpacity;
+            _controller.LuminosityOpacity = _luminosityOpacity;
+        }
+    }
+
     protected override void OnTargetConnected(ICompositionSupportsSystemBackdrop target, XamlRoot root)
     {
         base.OnTargetConnected(target, root);
+        if (!DesktopAcrylicController.IsSupported()) return;
+        _controller?.Dispose();
         _controller = new DesktopAcrylicController();
         _controller.AddSystemBackdropTarget(target);
         _controller.SetSystemBackdropConfiguration(new SystemBackdropConfiguration { IsInputActive = true, Theme = SystemBackdropTheme.Dark });
-        _controller.TintColor = Color.FromArgb(255, 28, 28, 30);
-        _controller.TintOpacity = 0.9f;
-        _controller.LuminosityOpacity = 0.5f;
+        _controller.TintColor = Color.FromArgb(255, 22, 22, 26);
+        _controller.TintOpacity = _tintOpacity;
+        _controller.LuminosityOpacity = _luminosityOpacity;
     }
 
     protected override void OnTargetDisconnected(ICompositionSupportsSystemBackdrop target)

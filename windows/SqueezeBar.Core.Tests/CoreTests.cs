@@ -229,8 +229,8 @@ public class ImageAndPdfPlanTests
     {
         var target = new CompressionConfiguration { TargetSizeMode = TargetSizeMode.Web2 };
         Assert.Equal(new ImagePlan(null, 0.95, false), Image(target, "jpg", size: 1_000_000));
-        var big = Image(target, "jpg", size: 20_000_000);   // ratio ~0.0996
-        Assert.Equal(2560, big.MaxLongEdge);
+        var big = Image(target, "jpg", size: 20_000_000);   // ratio ~0.0996 (< 0.10 -> 1920 cap)
+        Assert.Equal(1920, big.MaxLongEdge);
         Assert.Equal(0.268, big.Quality, 3);
         Assert.Null(Image(target with { PreserveResolutionInTargetMode = true }, "jpg", size: 20_000_000).MaxLongEdge);
     }
@@ -454,5 +454,64 @@ public class EngineTests : IDisposable
         var finished = new List<(CompressionResult? Result, string? Error)>();
         await Engine(Copy, finished).ProcessStagedAsync([item, new StagedQueueItem(_dir.File("b.png"), 1, MediaType.Image, baseConfig)], baseConfig);
         Assert.Equal(["a_min.jpg", "b_min.png"], finished.Select(f => Path.GetFileName(f.Result!.OutputPath)).Order());
+    }
+
+    [Fact]
+    public void CompressionProfileApplyAndMatch()
+    {
+        var defaults = CompressionProfile.DefaultProfiles();
+        Assert.Equal(["Balanced", "Compact", "High Quality"], defaults.Select(p => p.Name));
+
+        var compact = defaults[1];
+        var applied = compact.ApplyTo(new CompressionConfiguration(), ext => ext != "heic");
+        Assert.Equal(ImageFormatPolicy.PreserveOriginal, applied.ImageFormatPolicy);
+        Assert.Equal(TargetSizeMode.Off, applied.TargetSizeMode);
+
+        var exact = compact.ApplyTo(new CompressionConfiguration());
+        Assert.True(compact.Matches(exact));
+        Assert.False(compact.Matches(exact with { ImageQuality = 0.70 }));
+    }
+
+    [Fact]
+    public void AudioPlanHandles8Kbps()
+    {
+        var plan = AudioPlan.For(new CompressionConfiguration { AudioBitrate = AudioBitratePreference.K8 }, 30);
+        Assert.Equal(8_000, plan.Bitrate);
+        Assert.Equal(1, plan.Channels);
+        Assert.Equal(11_025, plan.SampleRate);
+    }
+
+    [Fact]
+    public void UpdateCheckerValidatesUrlsAndVersions()
+    {
+        Assert.Equal(ReleaseVersion.Parse("1.2.6"), ReleaseVersion.Parse("v1.2.6"));
+        Assert.Equal(ReleaseVersion.Parse("1.2.0"), ReleaseVersion.Parse("1.2"));
+        Assert.True(ReleaseVersion.Parse("v1.2.6")!.Value > ReleaseVersion.Parse("1.2.5")!.Value);
+        Assert.True(ReleaseVersion.Parse("1.10.0")!.Value > ReleaseVersion.Parse("1.2.6")!.Value);
+        Assert.Null(ReleaseVersion.Parse("invalid"));
+        Assert.Null(ReleaseVersion.Parse("+1.2.3"));
+
+        Assert.NotNull(UpdateChecker.ValidateReleaseUrl("https://github.com/MrBunUniverse/SqueezeBar/releases/tag/v1.2.6"));
+        Assert.NotNull(UpdateChecker.ValidateReleaseUrl("https://github.com/MrBunUniverse/SqueezeBar/releases/download/v1.2.6/SqueezeBar-windows-x64.zip"));
+        Assert.Null(UpdateChecker.ValidateReleaseUrl("http://github.com/MrBunUniverse/SqueezeBar/releases/tag/v1.2.6"));
+        Assert.Null(UpdateChecker.ValidateReleaseUrl("https://evil.example/MrBunUniverse/SqueezeBar/releases/tag/v1.2.6"));
+        Assert.Null(UpdateChecker.ValidateReleaseUrl("https://github.com/Other/Repo/releases/tag/v1.2.6"));
+
+        var winRel = new GitHubRelease("v1.2.7", "https://github.com/MrBunUniverse/SqueezeBar/releases/tag/v1.2.7", false, false,
+            [new GitHubReleaseAsset("SqueezeBar-windows-x64.zip", "https://github.com/MrBunUniverse/SqueezeBar/releases/download/v1.2.7/SqueezeBar-windows-x64.zip")]);
+        var macOnlyRel = new GitHubRelease("v1.2.8", "https://github.com/MrBunUniverse/SqueezeBar/releases/tag/v1.2.8", false, false,
+            [new GitHubReleaseAsset("SqueezeBar.dmg", "https://github.com/MrBunUniverse/SqueezeBar/releases/download/v1.2.8/SqueezeBar.dmg")]);
+        var x86Rel = new GitHubRelease("v1.2.9", "https://github.com/MrBunUniverse/SqueezeBar/releases/tag/v1.2.9", false, false,
+            [new GitHubReleaseAsset("SqueezeBar-windows-x86.zip", "https://github.com/MrBunUniverse/SqueezeBar/releases/download/v1.2.9/SqueezeBar-windows-x86.zip")]);
+
+        Assert.True(UpdateChecker.HasWindowsAsset(winRel, "x64"));
+        Assert.False(UpdateChecker.HasWindowsAsset(winRel, "arm64"));
+        Assert.False(UpdateChecker.HasWindowsAsset(macOnlyRel, "x64"));
+        Assert.False(UpdateChecker.HasWindowsAsset(x86Rel, "x64"));
+
+        // Picks latest valid Windows x64 release even when a newer macOS-only release exists above it.
+        var picked = UpdateChecker.PickLatestWindowsRelease([x86Rel, macOnlyRel, winRel], "1.2.6", "x64");
+        Assert.Equal("v1.2.7", picked?.TagName);
+        Assert.Equal("1.2.7", picked?.CleanVersion);
     }
 }

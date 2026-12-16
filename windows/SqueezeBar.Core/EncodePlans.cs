@@ -7,7 +7,7 @@ namespace SqueezeBar.Core;
 public readonly record struct VideoPlan(int Width, int Height, int VideoBitrate, int AudioBitrate)
 {
     public int AudioChannels => AudioBitrate <= 48_000 ? 1 : 2;
-    public int AudioSampleRate => AudioBitrate <= 48_000 ? 32_000 : 44_100;
+    public int AudioSampleRate => AudioBitrate <= 8_000 ? 11_025 : AudioBitrate <= 16_000 ? 16_000 : AudioBitrate <= 48_000 ? 32_000 : 44_100;
 
     public static VideoPlan For(CompressionConfiguration config, int sourceWidth, int sourceHeight, double durationSeconds, double sourceBitrate)
     {
@@ -29,7 +29,8 @@ public readonly record struct VideoPlan(int Width, int Height, int VideoBitrate,
             targetMB <= 2.5 ? 48_000 :
             targetMB <= 10.0 ? 64_000 : 96_000;
 
-        double available = Math.Max(120_000.0, targetTotalBits / durationSeconds - audioBitrate);
+        double safeDuration = Math.Max(durationSeconds, 0.1);
+        double available = Math.Max(120_000.0, targetTotalBits / safeDuration - audioBitrate);
 
         double autoScale = 1.0;
         if (!config.PreserveResolutionInTargetMode)
@@ -48,10 +49,13 @@ public readonly record struct VideoPlan(int Width, int Height, int VideoBitrate,
             autoScale = Math.Min(Math.Min(1.0, maxDim / longEdge), Math.Clamp(config.VideoResolutionScale, 0.25, 1.0));
         }
 
+        double cappedBitrate = sourceBitrate > 0 ? Math.Min(available, sourceBitrate * 0.95) : available;
+        int finalBitrate = (int)Math.Clamp(cappedBitrate, 120_000.0, 100_000_000.0);
+
         return new(
             Even(sourceWidth * autoScale),
             Even(sourceHeight * autoScale),
-            (int)Math.Min(available, sourceBitrate * 0.95),
+            finalBitrate,
             audioBitrate);
     }
 
@@ -82,7 +86,7 @@ public readonly record struct AudioPlan(int Bitrate, int Channels, int SampleRat
         return new(
             bitrate,
             bitrate <= 32_000 ? 1 : 2,
-            bitrate <= 16_000 ? 16_000 : bitrate <= 32_000 ? 22_050 : 44_100);
+            bitrate <= 8_000 ? 11_025 : bitrate <= 16_000 ? 16_000 : bitrate <= 32_000 ? 22_050 : 44_100);
     }
 }
 
@@ -133,7 +137,7 @@ public readonly record struct ImagePlan(double? MaxLongEdge, double Quality, boo
         return new(quality <= 0.60 ? 2048 : null, quality, false);
 
         double? Cap(double ratio, double at2560, double at1920) =>
-            ratio < at2560 && longEdge > 2560 ? 2560 : ratio < at1920 && longEdge > 1920 ? 1920 : null;
+            ratio < at1920 && longEdge > 1920 ? 1920 : ratio < at2560 && longEdge > 2560 ? 2560 : null;
     }
 
     /// <summary>Final resize factor (aspect ratio kept) from the user's scale and this plan's size cap.</summary>

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Text;
 using System.Text.RegularExpressions;
 using SqueezeBar.Core;
 
@@ -7,10 +8,12 @@ namespace SqueezeBar.Media;
 
 /// <summary>
 /// The bundled ffmpeg.exe, used only when Windows' own codecs can't do the job (HEVC without the paid
-/// extension, MKV/WebM, GIF, WebP, AVIF). It ships beside the app and is never downloaded at runtime.
+/// extension, MKV/WebM, GIF, WebP, AVIF, low-bitrate AAC, metadata stripping). Never downloaded at runtime.
 /// </summary>
 public static partial class Ffmpeg
 {
+    const int MaxStderrTailChars = 65_536;
+
     public static string? ExePath { get; } = Find();
     public static bool IsAvailable => ExePath is not null;
 
@@ -33,7 +36,7 @@ public static partial class Ffmpeg
     public static async Task<MediaInfo> ProbeAsync(string file, CancellationToken cancel)
     {
         // With no output file FFmpeg prints the stream list to stderr and exits non-zero; that listing is all we need.
-        var (_, text) = await ExecuteAsync(["-hide_banner", "-i", file], null, cancel);
+        var (_, text) = await ExecuteAsync(["-nostdin", "-hide_banner", "-i", file], null, cancel);
         static double Number(string s) => double.Parse(s, CultureInfo.InvariantCulture);
 
         double duration = DurationPattern().Match(text) is { Success: true } d
@@ -43,51 +46,82 @@ public static partial class Ffmpeg
         var lines = text.Split('\n');
         // Cover art in audio files is listed as a video stream; it isn't one.
         var video = lines.FirstOrDefault(l => l.Contains("Video:") && l.Contains("Stream #") && !l.Contains("attached pic"));
-        bool hasAudio = lines.Any(l => l.Contains("Audio:") && l.Contains("Stream #"));
-        if (video is null || SizePattern().Match(video) is not { Success: true } size)
-            return new(duration, false, 0, 0, 0, 0, hasAudio);
-
-        int width = int.Parse(size.Groups[1].Value), height = int.Parse(size.Groups[2].Value);
-        if (RotationPattern().Match(text) is { Success: true } r && Math.Abs(Math.Abs(Number(r.Groups[1].Value)) % 180 - 90) < 1)
-            (width, height) = (height, width);
-        double fps = FpsPattern().Match(video) is { Success: true } f ? Number(f.Groups[1].Value) : 0;
-        double videoBitrate = StreamBitratePattern().Match(video) is { Success: true } vb ? Number(vb.Groups[1].Value) * 1000 : totalBitrate;
-        return new(duration, true, width, height, fps, videoBitrate, hasAudio);
-    }
-
-    /// <summary>Runs an encode, reporting progress from FFmpeg's own progress stream and stopping when the job is cancelled.</summary>
-    public static async Task RunAsync(IEnumerable<string> arguments, double duration, JobControl control, IProgress<double>? progress)
-    {
-        string[] prefix = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats", "-progress", "pipe:1"];
-        void OnOutput(string line)
+        int width = 0, height = 0;
+        double fps = 0, videoBitrate = 0;
+        if (video is not null)
         {
-            // out_time_us (older builds: out_time_ms, also in microseconds) is the encoded position.
-            if (duration <= 0 || progress is null || !line.StartsWith("out_time_", StringComparison.Ordinal)) return;
-            var parts = line.Split('=');
-            if (parts[0] is "out_time_us" or "out_time_ms" && long.TryParse(parts[^1], out var micros))
-                progress.Report(Math.Clamp(micros / 1e6 / duration, 0, 0.99));
+            if (SizePattern().Match(video) is { Success: true } s) { width = int.Parse(s.Groups[1].Value); height = int.Parse(s.Groups[2].Value); }
+            if (FpsPattern().Match(video) is { Success: true } f) fps = Number(f.Groups[1].Value);
+            if (StreamBitratePattern().Match(video) is { Success: true } vb) videoBitrate = Number(vb.Groups[1].Value) * 1000;
+            // Portrait phone footage is often stored landscape with a rotation displaymatrix; FFmpeg auto-rotates on decode.
+            if (RotationPattern().Match(text) is { Success: true } r && Math.Abs(Number(r.Groups[1].Value)) % 180 is > 45 and < 135)
+                (width, height) = (height, width);
         }
-        var (exitCode, errors) = await ExecuteAsync([.. prefix, .. arguments], OnOutput, control.Token);
-        if (exitCode != 0)
-            throw new InvalidOperationException(errors.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault() ?? $"FFmpeg exited with code {exitCode}.");
+        return new(duration, video is not null, width, height, fps, videoBitrate > 0 ? videoBitrate : totalBitrate,
+            lines.Any(l => l.Contains("Audio:") && l.Contains("Stream #")));
     }
 
-    static async Task<(int ExitCode, string Errors)> ExecuteAsync(IEnumerable<string> arguments, Action<string>? onOutput, CancellationToken cancel)
+    /// <summary>Runs ffmpeg with progress reporting; kills the whole process tree if cancelled.</summary>
+    public static async Task RunAsync(IEnumerable<string> arguments, double durationSeconds, JobControl control, IProgress<double>? progress)
     {
-        var start = new ProcessStartInfo(ExePath ?? throw new InvalidOperationException("FFmpeg is not bundled with this build."))
+        var full = new List<string> { "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1" };
+        full.AddRange(arguments);
+        var (exitCode, error) = await ExecuteAsync(full, line =>
         {
-            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
-        };
-        foreach (var argument in arguments) start.ArgumentList.Add(argument); // ArgumentList quotes paths safely
+            // FFmpeg writes out_time_us=... (older builds: out_time_ms=..., also microseconds).
+            if (progress is null || durationSeconds <= 0 || (!line.StartsWith("out_time_us=") && !line.StartsWith("out_time_ms="))) return;
+            if (long.TryParse(line.AsSpan(12), out long us) && us > 0)
+                progress.Report(Math.Clamp(us / 1_000_000.0 / durationSeconds, 0, 0.99));
+        }, control.Token);
 
-        using var process = Process.Start(start)!;
-        try { process.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { } // keep the PC responsive while encoding
-        using var registration = cancel.Register(() => { try { process.Kill(entireProcessTree: true); } catch { } });
+        control.Token.ThrowIfCancellationRequested();
+        if (exitCode != 0)
+        {
+            var reason = error.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).LastOrDefault() ?? $"exit code {exitCode}";
+            throw new InvalidOperationException($"FFmpeg failed: {reason}");
+        }
+    }
 
-        var errors = process.StandardError.ReadToEndAsync(CancellationToken.None);
-        while (await process.StandardOutput.ReadLineAsync(CancellationToken.None) is string line) onOutput?.Invoke(line);
-        await process.WaitForExitAsync(CancellationToken.None);
+    static async Task<(int ExitCode, string Error)> ExecuteAsync(IEnumerable<string> arguments, Action<string>? onOutput, CancellationToken cancel)
+    {
         cancel.ThrowIfCancellationRequested();
-        return (process.ExitCode, await errors);
+        if (ExePath is null) throw new InvalidOperationException("FFmpeg is not bundled in this build.");
+
+        var start = new ProcessStartInfo(ExePath) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var a in arguments) start.ArgumentList.Add(a);
+
+        using var process = Process.Start(start) ?? throw new InvalidOperationException("Failed to start FFmpeg.");
+        try { process.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { /* exited already */ }
+        using var onCancel = cancel.Register(() => { try { process.Kill(entireProcessTree: true); } catch { } });
+
+        var errors = ReadBoundedTailAsync(process.StandardError, MaxStderrTailChars);
+        try
+        {
+            while (await process.StandardOutput.ReadLineAsync(cancel) is string line)
+                onOutput?.Invoke(line);
+            await process.WaitForExitAsync(cancel);
+            return (process.ExitCode, await errors);
+        }
+        catch
+        {
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+            try { await errors; } catch { }
+            throw;
+        }
+    }
+
+    /// <summary>Reads stderr to completion without letting corrupt inputs allocate hundreds of MB in RAM.</summary>
+    static async Task<string> ReadBoundedTailAsync(StreamReader reader, int maxChars)
+    {
+        var sb = new StringBuilder();
+        var buffer = new char[4096];
+        int read;
+        while ((read = await reader.ReadAsync(buffer, 0, buffer.Length)) > 0)
+        {
+            sb.Append(buffer, 0, read);
+            if (sb.Length > maxChars * 2)
+                sb.Remove(0, sb.Length - maxChars);
+        }
+        return sb.Length > maxChars ? sb.ToString(sb.Length - maxChars, maxChars) : sb.ToString();
     }
 }
