@@ -3623,7 +3623,8 @@ extension View {
     }
 }
 
-/// A blob of liquid lying in a pill row: two round ends joined by sides that pinch into a neck when stretched.
+/// A liquid-gel pill that gathers smoothly into a glossy droplet/sphere while gliding between options,
+/// then pours elastically into the target pill with organic surface-tension curves.
 struct LiquidPillShape: Shape {
     var minX: CGFloat
     var maxX: CGFloat
@@ -3633,17 +3634,37 @@ struct LiquidPillShape: Shape {
     var pinch: CGFloat = 0
     /// Vertical squash (< 0) or stretch (> 0) as a fraction of the height.
     var squash: CGFloat = 0
+    /// 0 = resting pill, 1 = contracted sphere/circle in transit.
+    var orb: CGFloat = 0
+    /// 0 = resting, 1 = peak liquid flow (subtle trailing taper and surface-tension meniscus).
+    var flow: CGFloat = 0
+    /// Secondary gel cushion wave on impact (> 0 plumps the leading body, < 0 rebounds).
+    var gel: CGFloat = 0
     var leadsRight = true
 
     static let hidden = LiquidPillShape(minX: 0, maxX: 0, midY: 0, height: 0)
 
-    init(minX: CGFloat, maxX: CGFloat, midY: CGFloat, height: CGFloat, pinch: CGFloat = 0, squash: CGFloat = 0, leadsRight: Bool = true) {
+    init(
+        minX: CGFloat,
+        maxX: CGFloat,
+        midY: CGFloat,
+        height: CGFloat,
+        pinch: CGFloat = 0,
+        squash: CGFloat = 0,
+        orb: CGFloat = 0,
+        flow: CGFloat = 0,
+        gel: CGFloat = 0,
+        leadsRight: Bool = true
+    ) {
         self.minX = minX
         self.maxX = maxX
         self.midY = midY
         self.height = height
         self.pinch = pinch
         self.squash = squash
+        self.orb = orb
+        self.flow = flow
+        self.gel = gel
         self.leadsRight = leadsRight
     }
 
@@ -3664,31 +3685,42 @@ struct LiquidPillShape: Shape {
     func path(in rect: CGRect) -> Path {
         let width = maxX - minX
         guard width > 1, height > 1 else { return Path() }
-        let ease = pinch * pinch * (3 - 2 * pinch)
-        let half = height / 2
-        // The leading end keeps its mass; the tail thins out as it is pulled along.
-        let leadR = min(half * (1 + squash * 0.5), width / 2)
-        let tailR = min(half * (1 + squash) * (1 - 0.18 * ease), width / 2)
+        let half = min(height, width) / 2
+        let clampedFlow = min(max(flow, 0), 1)
+        let flowEase = clampedFlow * clampedFlow * (3 - 2 * clampedFlow)
+        let gelWave = min(max(gel, -0.08), 0.08)
+
+        // Leading nose stays full and plump; trailing tail tapers softly while flowing like a gel droplet.
+        let leadR = min(half * (1 + max(gelWave, 0) * 0.35), width / 2)
+        let tailR = min(half * (1 - 0.16 * flowEase - max(-gelWave, 0) * 0.25), width / 2)
         let rL = leadsRight ? tailR : leadR
         let rR = leadsRight ? leadR : tailR
         let cL = minX + rL
         let cR = maxX - rR
-        // The neck forms a little behind the middle, where the liquid is thinnest.
-        let neckX = (cL + cR) / 2 + (cR - cL) * (leadsRight ? -0.12 : 0.12)
-        let neck = min(rL, rR) * (1 - 0.46 * ease)
 
         var path = Path()
-        path.move(to: CGPoint(x: cL, y: midY - rL))
-        Self.addSide(&path, from: CGPoint(x: cL, y: midY - rL), neck: CGPoint(x: neckX, y: midY - neck), to: CGPoint(x: cR, y: midY - rR))
-        path.addArc(center: CGPoint(x: cR, y: midY), radius: rR, startAngle: .degrees(-90), endAngle: .degrees(90), clockwise: false)
-        Self.addSide(&path, from: CGPoint(x: cR, y: midY + rR), neck: CGPoint(x: neckX, y: midY + neck), to: CGPoint(x: cL, y: midY + rL))
-        path.addArc(center: CGPoint(x: cL, y: midY), radius: rL, startAngle: .degrees(90), endAngle: .degrees(270), clockwise: false)
-        path.closeSubpath()
+        if cR - cL <= 0.01 {
+            let cx = (minX + maxX) / 2
+            path.move(to: CGPoint(x: cx + half, y: midY))
+            path.addArc(center: CGPoint(x: cx, y: midY), radius: half, startAngle: .degrees(0), endAngle: .degrees(360), clockwise: false)
+            path.closeSubpath()
+        } else {
+            // Subtle surface-tension curve along the top/bottom walls during flow, swelling softly on wall impact.
+            let midX = (cL + cR) / 2 + (cR - cL) * (leadsRight ? -0.08 : 0.08) * flowEase
+            let baseWaist = min(rL, rR) * (1 - 0.13 * flowEase)
+            let waist = min(baseWaist * (1 + gelWave * 0.55), half * 1.04)
+
+            path.move(to: CGPoint(x: cL, y: midY - rL))
+            Self.addGelSide(&path, from: CGPoint(x: cL, y: midY - rL), mid: CGPoint(x: midX, y: midY - waist), to: CGPoint(x: cR, y: midY - rR))
+            path.addArc(center: CGPoint(x: cR, y: midY), radius: rR, startAngle: .degrees(-90), endAngle: .degrees(90), clockwise: false)
+            Self.addGelSide(&path, from: CGPoint(x: cR, y: midY + rR), mid: CGPoint(x: midX, y: midY + waist), to: CGPoint(x: cL, y: midY + rL))
+            path.addArc(center: CGPoint(x: cL, y: midY), radius: rL, startAngle: .degrees(90), endAngle: .degrees(270), clockwise: false)
+            path.closeSubpath()
+        }
         return path
     }
 
-    /// Two cubics with flat tangents at the ends and at the neck, so the side meets the round ends smoothly.
-    private static func addSide(_ path: inout Path, from a: CGPoint, neck m: CGPoint, to b: CGPoint) {
+    private static func addGelSide(_ path: inout Path, from a: CGPoint, mid m: CGPoint, to b: CGPoint) {
         let k: CGFloat = 0.55
         path.addCurve(to: m, control1: CGPoint(x: a.x + (m.x - a.x) * k, y: a.y), control2: CGPoint(x: m.x - (m.x - a.x) * k, y: m.y))
         path.addCurve(to: b, control1: CGPoint(x: m.x + (b.x - m.x) * k, y: m.y), control2: CGPoint(x: b.x - (b.x - m.x) * k, y: b.y))
@@ -3705,9 +3737,9 @@ private struct InvertedPathShape: Shape {
     }
 }
 
-/// Spring physics for the liquid: each edge has its own spring, the edge facing the travel direction is
-/// quick and the trailing edge is slower and hangs on briefly, so the blob stretches across the gap and
-/// then contracts into the target with a jelly wobble. Only stepped while something moves.
+/// Spring physics for the forward-gathering liquid orb: the leading edge glides forward while the
+/// trailing edge whips forward into it so the pill gathers smoothly into a sphere in the direction
+/// of travel, then pours elastically across the target tab with a soft wall cushion.
 final class LiquidPillSim: ObservableObject {
     private struct Edge {
         var x: CGFloat = 0
@@ -3719,28 +3751,32 @@ final class LiquidPillSim: ObservableObject {
         let damping: CGFloat
     }
 
-    private static let lead = Spring(response: 0.28, damping: 0.72)
-    private static let trail = Spring(response: 0.45, damping: 0.68)
-    private static let dragLead = Spring(response: 0.11, damping: 0.86)
-    private static let dragTrail = Spring(response: 0.30, damping: 0.74)
-    private static let jelly = Spring(response: 0.24, damping: 0.40)
+    private static let trailWhip = Spring(response: 0.29, damping: 0.80)
+    private static let leadGlide = Spring(response: 0.34, damping: 0.84)
+    private static let leadPour = Spring(response: 0.38, damping: 0.58)
+    private static let dragTravel = Spring(response: 0.12, damping: 0.86)
+    private static let impactSpring = Spring(response: 0.28, damping: 0.44)
 
-    private var lo = Edge()
-    private var hi = Edge()
-    private var squash = Edge()
+    /// Trailing edge (`minX` when moving right, `maxX` when moving left) — lands on the entry side of the target tab.
+    private var anchor = Edge()
+    /// Leading edge (`maxX` when moving right, `minX` when moving left) — gathers ahead, then pours to the far side.
+    private var lead = Edge()
+    /// Subtle vertical breath/cushion when gathering into an orb or striking the far wall.
+    private var impact = Edge()
     private var goalLo: CGFloat = 0
     private var goalHi: CGFloat = 0
+    private var dragCenter: CGFloat = 0
+    private var dragOptionCenter: CGFloat = 0
+    private var tripDistance: CGFloat = 0
     private var midY: CGFloat = 0
     private var height: CGFloat = 0
-    private var restWidth: CGFloat = 0
     private var movingRight = true
-    private var holdUntil: TimeInterval = 0
-    private var holdX: CGFloat = 0
     private var dragging = false
+    private var impulseApplied = false
+    private var wallHitApplied = false
     private var lastTarget: CGRect?
     private var visible = false
     private var clock: TimeInterval = 0
-    private var edgesRestingSince: TimeInterval?
     private(set) var isSettled = true
     private var completionPending = false
     private let onArrival: () -> Void
@@ -3749,6 +3785,15 @@ final class LiquidPillSim: ObservableObject {
     init(onArrival: @escaping () -> Void = {}) {
         self.onArrival = onArrival
     }
+
+    private var goalWidth: CGFloat { goalHi - goalLo }
+    private var goalAnchor: CGFloat { movingRight ? goalLo : goalHi }
+    private var goalLead: CGFloat { movingRight ? goalHi : goalLo }
+    private var dir: CGFloat { movingRight ? 1 : -1 }
+
+    private var currentMinX: CGFloat { movingRight ? anchor.x : lead.x }
+    private var currentMaxX: CGFloat { movingRight ? lead.x : anchor.x }
+    private var rawWidth: CGFloat { (lead.x - anchor.x) * dir }
 
     func selectionChanged(animated: Bool) {
         completionPending = true
@@ -3787,59 +3832,85 @@ final class LiquidPillSim: ObservableObject {
         guard !isSettled, time > clock else { return }
         var remaining = CGFloat(min(time - clock, 1.0 / 30))
         clock = time
-        let holding = time < holdUntil
         while remaining > 0 {
             let h = min(1.0 / 240, remaining)
             remaining -= h
-            integrate(h, holding: holding)
+            integrate(h)
         }
-        // The fast edge lands before the trailing edge and jelly finish resting.
-        let leadingEdgeArrived = movingRight ? hi.x >= goalHi - 2 : lo.x <= goalLo + 2
-        if !dragging && !holding && leadingEdgeArrived { completeMove() }
-        let edgesResting = !dragging && !holding
-            && abs(lo.x - goalLo) < 0.25 && abs(hi.x - goalHi) < 0.25
-            && abs(lo.v) < 4 && abs(hi.v) < 4
-        if edgesResting {
-            if edgesRestingSince == nil { edgesRestingSince = time }
-        } else {
-            edgesRestingSince = nil
+        let arrivalThreshold = max(tripDistance * 0.08, 4)
+        if !dragging && abs(anchor.x - goalAnchor) <= arrivalThreshold {
+            completeMove()
         }
-        let deformationResting = abs(squash.x) < 0.004 && abs(squash.v) < 0.08
-        if edgesResting && (deformationResting || time - (edgesRestingSince ?? time) >= 0.3) {
-            lo = Edge(x: goalLo)
-            hi = Edge(x: goalHi)
-            squash = Edge()
-            restWidth = goalHi - goalLo
+        let anchorResting = !dragging
+            && abs(anchor.x - goalAnchor) < 0.25 && abs(anchor.v) < 4
+        let leadResting = !dragging
+            && abs(lead.x - goalLead) < 0.25 && abs(lead.v) < 4
+        let impactResting = abs(impact.x) < 0.003 && abs(impact.v) < 0.05
+        if anchorResting && leadResting && impactResting {
+            anchor = Edge(x: goalAnchor)
+            lead = Edge(x: goalLead)
+            impact = Edge()
+            tripDistance = 0
             isSettled = true
             completeMove()
         }
     }
 
-    var shape: LiquidPillShape {
-        guard visible else { return .hidden }
-        // Drawn with soft limits so long trips don't turn into a noodle or fly past the end of the row.
-        let soft = { (amount: CGFloat, limit: CGFloat) in amount > 0 ? limit * tanh(amount / limit) : amount }
-        var minX = lo.x
-        var maxX = hi.x
-        if movingRight {
-            maxX = goalHi + soft(maxX - goalHi, height * 0.2)
-        } else {
-            minX = goalLo - soft(goalLo - minX, height * 0.2)
-        }
-        let rest = max(restWidth, goalHi - goalLo)
-        let length = rest + soft(maxX - minX - rest, height * 3)
-        if movingRight { minX = maxX - length } else { maxX = minX + length }
-        return LiquidPillShape(
-            minX: minX, maxX: maxX, midY: midY, height: height,
-            pinch: min(max((length - rest) / max(height, 1) / 2, 0), 1),
-            squash: squash.x,
-            leadsRight: movingRight
-        )
+    private var sphereDiameter: CGFloat {
+        min(goalWidth, height * 0.94)
     }
 
-    /// How much longer than at rest the blob is, in pill heights.
-    private var stretch: CGFloat {
-        (hi.x - lo.x - max(restWidth, goalHi - goalLo)) / max(height, 1)
+    var shape: LiquidPillShape {
+        guard visible else { return .hidden }
+        let minDiameter = sphereDiameter
+        let raw = rawWidth
+        // Soft-cushion both ends: smooth floor near the circle diameter (no hard stop) and soft far-wall press.
+        let softMin: CGFloat
+        if raw < minDiameter {
+            let deficit = minDiameter - raw
+            let floorSlack = max(height * 0.06, 1)
+            softMin = minDiameter - floorSlack * tanh(deficit / floorSlack)
+        } else {
+            softMin = raw
+        }
+        let overshoot = softMin - goalWidth
+        let softWall = max(height * 0.14, 2)
+        let cushionedWidth = overshoot > 0
+            ? goalWidth + softWall * tanh(overshoot / softWall)
+            : softMin
+
+        let span = max(goalWidth - minDiameter, 1)
+        let orb: CGFloat = goalWidth > minDiameter + 0.5
+            ? min(max((goalWidth - cushionedWidth) / span, 0), 1)
+            : 0
+        // Slight plump when gathered into an orb + subtle breath on far-wall impact.
+        let breath = min(max(impact.x, -0.04), 0.07)
+        let effectiveHeight = height * (1 - 0.04 * orb + breath)
+        let finalWidth = max(cushionedWidth, effectiveHeight)
+        let minX: CGFloat
+        let maxX: CGFloat
+        if movingRight {
+            minX = anchor.x
+            maxX = anchor.x + finalWidth
+        } else {
+            maxX = anchor.x
+            minX = anchor.x - finalWidth
+        }
+        // Smooth flow intensity from edge speeds so the gel tapers & curves organically while moving.
+        let travelSpeed = max(abs(anchor.v), abs(lead.v))
+        let flow = min(max(travelSpeed / max(height * 16, 1), 0), 1)
+        return LiquidPillShape(
+            minX: minX,
+            maxX: maxX,
+            midY: midY,
+            height: effectiveHeight,
+            pinch: 0,
+            squash: 0,
+            orb: orb,
+            flow: flow,
+            gel: breath,
+            leadsRight: movingRight
+        )
     }
 
     private func wake(at time: TimeInterval) {
@@ -3849,12 +3920,21 @@ final class LiquidPillSim: ObservableObject {
         }
     }
 
+    /// Preserves exact edge positions and velocities when reversing direction mid-flight.
+    private func setDirection(movingRight newDirection: Bool) {
+        guard newDirection != movingRight else { return }
+        swap(&anchor, &lead)
+        movingRight = newDirection
+    }
+
     /// Hidden views resume at the current selection, without replaying an old flight.
     func snap(to target: CGRect?, at time: TimeInterval) {
         completionPending = false
         dragging = false
-        holdUntil = 0
-        edgesRestingSince = nil
+        impulseApplied = false
+        wallHitApplied = false
+        tripDistance = 0
+        impact = Edge()
         clock = time
         if let target {
             move(to: target, at: time, snap: true)
@@ -3872,59 +3952,114 @@ final class LiquidPillSim: ObservableObject {
         goalLo = rect.minX
         goalHi = rect.maxX
         if snap {
-            lo = Edge(x: rect.minX)
-            hi = Edge(x: rect.maxX)
-            squash = Edge()
-            restWidth = rect.width
+            movingRight = true
+            anchor = Edge(x: rect.minX)
+            lead = Edge(x: rect.maxX)
+            impact = Edge()
+            impulseApplied = false
+            wallHitApplied = false
+            tripDistance = 0
             visible = true
             isSettled = true
             return
         }
-        let trip = rect.midX - (lo.x + hi.x) / 2
+        let currentMidX = (currentMinX + currentMaxX) / 2
+        let trip = rect.midX - currentMidX
         guard abs(trip) > 2 else {
             let wasMoving = !isSettled
             move(to: rect, at: time, snap: true)
             if wasMoving { completeMove() }
             return
         }
-        edgesRestingSince = nil
         wake(at: time)
-        movingRight = trip > 0
-        restWidth = hi.x - lo.x
-        holdX = movingRight ? lo.x : hi.x
-        // The trailing edge lets go a moment later, longer on longer trips.
-        holdUntil = time + min(0.03 + 0.02 * Double(abs(trip) / max(rect.width, 1)), 0.09)
+        setDirection(movingRight: trip > 0)
+        impulseApplied = false
+        wallHitApplied = false
+        tripDistance = max(abs(goalAnchor - anchor.x), abs(trip))
     }
 
-    private func follow(center: CGFloat, option: CGRect, at time: TimeInterval) {
+    private func follow(center newDragCenter: CGFloat, option: CGRect, at time: TimeInterval) {
         if !visible { move(to: option, at: time, snap: true) }
         wake(at: time)
+        if abs(newDragCenter - dragCenter) > 1 {
+            setDirection(movingRight: newDragCenter > dragCenter)
+        }
         dragging = true
+        impulseApplied = false
+        wallHitApplied = false
         lastTarget = nil
-        holdUntil = 0
-        let newLo = center - option.width / 2
-        if abs(newLo - goalLo) > 1 { movingRight = newLo > goalLo }
-        goalLo = newLo
-        goalHi = newLo + option.width
-        restWidth = option.width
+        dragCenter = newDragCenter
+        goalLo = option.minX
+        goalHi = option.maxX
+        dragOptionCenter = option.midX
         midY = option.midY
         height = option.height
     }
 
-    private func integrate(_ h: CGFloat, holding: Bool) {
-        // A re-selection can capture a stretched width; it must not become a permanent rest width.
-        restWidth += (goalHi - goalLo - restWidth) * (1 - exp(-12 * h))
-        let lead = dragging ? Self.dragLead : Self.lead
-        let trail = dragging ? Self.dragTrail : Self.trail
-        if movingRight {
-            Self.step(&hi, to: goalHi, lead, h)
-            Self.step(&lo, to: holding ? holdX : goalLo, trail, h)
-        } else {
-            Self.step(&lo, to: goalLo, lead, h)
-            Self.step(&hi, to: holding ? holdX : goalHi, trail, h)
+    private func integrate(_ h: CGFloat) {
+        let minDiameter = sphereDiameter
+        if dragging {
+            let currentCenter = (currentMinX + currentMaxX) / 2
+            let centerVelocity = (anchor.v + lead.v) / 2
+            let speedFactor = min(abs(centerVelocity) / max(height * 9, 1), 1)
+            let offsetFactor = min(abs(currentCenter - dragOptionCenter) / max(goalWidth * 0.35, 1), 1)
+            let t = max(speedFactor, offsetFactor)
+            let dragOrb = t * t * (3 - 2 * t)
+            let dragWidth = goalWidth + (minDiameter - goalWidth) * dragOrb
+            let anchorTarget = dragCenter - dir * (dragWidth / 2)
+            let leadTarget = dragCenter + dir * (dragWidth / 2)
+            Self.step(&anchor, to: anchorTarget, Self.dragTravel, h)
+            Self.step(&lead, to: leadTarget, Self.dragTravel, h)
+            Self.step(&impact, to: 0, Self.impactSpring, h)
+            return
         }
-        // Volume is roughly kept: a stretched blob gets thinner, a compressed one taller, and it wobbles back.
-        Self.step(&squash, to: min(max(-0.09 * stretch, -0.16), 0.08), Self.jelly, h)
+
+        // Trailing edge whips forward toward the target's entry edge.
+        Self.step(&anchor, to: goalAnchor, Self.trailWhip, h)
+
+        // Smooth quintic blend from gathering into an orb (0) to pouring across the target tab (1).
+        let remaining = abs(goalAnchor - anchor.x)
+        let releaseDist = max(tripDistance * 0.08, height * 0.5)
+        let u = 1 - min(max(remaining / max(releaseDist, 1), 0), 1)
+        let pour = u * u * u * (u * (6 * u - 15) + 10)
+
+        // Leading edge glides forward to the orb doorway first, then pours smoothly to the far wall.
+        let gatherLead = goalAnchor + dir * minDiameter
+        let leadTarget = gatherLead + (goalLead - gatherLead) * pour
+        let leadSpring = Spring(
+            response: Self.leadGlide.response + (Self.leadPour.response - Self.leadGlide.response) * pour,
+            damping: Self.leadGlide.damping + (Self.leadPour.damping - Self.leadGlide.damping) * pour
+        )
+
+        // Transfer forward momentum into the leading edge as the tail catches up and opens the pour.
+        if !impulseApplied && pour > 0.25 {
+            impulseApplied = true
+            let boost = min(abs(anchor.v) * 0.35, goalWidth * 2.4)
+            lead.v += dir * boost
+        }
+
+        let prevLeadProgress = (lead.x - goalAnchor) * dir
+        Self.step(&lead, to: leadTarget, leadSpring, h)
+
+        // Soft elastic pressure if the fast tail compresses closer than a sphere diameter:
+        // transfers momentum smoothly forward into the nose instead of a hard clamp.
+        let gap = (lead.x - anchor.x) * dir
+        if gap < minDiameter {
+            let compression = minDiameter - gap
+            let push = compression * 180 * h
+            lead.v += dir * push
+            anchor.v -= dir * push * 0.25
+            impact.v += min(compression / max(height, 1), 0.2) * 1.4 * h
+        }
+
+        // Trigger a subtle vertical breath/cushion when the filling wave strikes the far wall.
+        let newLeadProgress = (lead.x - goalAnchor) * dir
+        if !wallHitApplied && prevLeadProgress < goalWidth && newLeadProgress >= goalWidth && lead.v * dir > 0 {
+            wallHitApplied = true
+            let hitStrength = min((abs(lead.v) / max(goalWidth, 1)) * 0.30, 0.52)
+            impact.v += max(hitStrength, 0.20)
+        }
+        Self.step(&impact, to: 0, Self.impactSpring, h)
     }
 
     private static func step(_ edge: inout Edge, to goal: CGFloat, _ spring: Spring, _ h: CGFloat) {
@@ -4093,20 +4228,94 @@ struct SelectedPillDragGesture<Option: Hashable>: ViewModifier {
     private func liquidLayers<BaseRow: View & Equatable, RevealRow: View & Equatable>(baseRow: BaseRow, revealRow: RevealRow, blob: LiquidPillShape) -> some View {
         let blobPath = blob.path(in: .zero)
         let hasGlow = style.glow != .clear
+        let orb = blob.orb
+        let energy = max(orb, blob.flow)
+        let midX = (blob.minX + blob.maxX) / 2
+        let diameter = max(blob.height, 1)
+        let blobWidth = max(blob.maxX - blob.minX, diameter)
 
         return baseRow
             .equatable()
             .mask(InvertedPathShape(blobPath: blobPath).fill(style: FillStyle(eoFill: true)))
             .background {
                 ZStack {
-                    blobPath.fill(LinearGradient(colors: [state.accentColor.opacity(0.95), state.accentColor.opacity(0.85)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    // Rich translucent gel body.
+                    blobPath.fill(
+                        LinearGradient(
+                            colors: [
+                                state.accentColor.opacity(0.96),
+                                state.accentColor.opacity(0.84)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
                     if style.volume {
-                        // Lighter on top, slightly deeper underneath.
-                        blobPath.fill(LinearGradient(colors: [.white.opacity(0.20), .white.opacity(0), .black.opacity(0.10)], startPoint: .top, endPoint: .bottom))
+                        // Gel depth: bright top surface, deep center, and soft caustic bounce along the bottom rim.
+                        blobPath.fill(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .white.opacity(0.32 + 0.12 * energy), location: 0.0),
+                                    .init(color: .white.opacity(0.06), location: 0.34),
+                                    .init(color: .black.opacity(0.08), location: 0.72),
+                                    .init(color: .white.opacity(0.18 + 0.10 * energy), location: 1.0)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        // Glossy upper gel meniscus highlight that tightens into a droplet specular when contracted.
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [.white.opacity(0.34 + 0.16 * energy), .white.opacity(0.0)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .frame(
+                                width: max(blobWidth - diameter * 0.36, diameter * 0.42),
+                                height: diameter * 0.40
+                            )
+                            .position(x: midX, y: blob.midY - diameter * 0.24)
+                            .blur(radius: 1.2)
+                            .mask(blobPath)
+
+                        if energy > 0.01 {
+                            // Focused spherical droplet glint during orb glide and gel pour.
+                            Circle()
+                                .fill(
+                                    RadialGradient(
+                                        colors: [.white.opacity(0.46 * energy), .white.opacity(0.10 * energy), .clear],
+                                        center: UnitPoint(x: 0.36, y: 0.26),
+                                        startRadius: 0,
+                                        endRadius: diameter * 0.58
+                                    )
+                                )
+                                .frame(width: diameter, height: diameter)
+                                .position(x: midX, y: blob.midY)
+                                .mask(blobPath)
+                        }
                     }
-                    blobPath.stroke(style.stroke, lineWidth: 0.5)
+                    // Refractive glass/gel rim stroke (bright top edge, subtle caustic bottom).
+                    blobPath.stroke(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .white.opacity(0.44 + 0.14 * energy), location: 0.0),
+                                .init(color: .white.opacity(0.10), location: 0.50),
+                                .init(color: .white.opacity(0.24 + 0.10 * energy), location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.75
+                    )
                 }
-                .shadow(color: hasGlow ? style.glow : .clear, radius: hasGlow ? 5 : 0, y: hasGlow ? 1.5 : 0)
+                .shadow(
+                    color: hasGlow ? style.glow : state.accentColor.opacity(0.18 + 0.26 * energy),
+                    radius: hasGlow ? 5 : (2.5 + 4.0 * energy),
+                    y: hasGlow ? 1.5 : (0.8 + 1.0 * energy)
+                )
             }
             .overlay {
                 revealRow
